@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 
-from approval_gate.models import Status
+from approval_gate.models import Quorum, Status
 from approval_gate.state import Decision, Event, decide
 
 from support import make_request
@@ -96,3 +96,40 @@ def test_unknown_event_raises() -> None:
     request = make_request()
     with pytest.raises(ValueError, match="unknown event"):
         decide(request, cast(Event, "dance"), 0)
+
+
+def test_approval_before_quorum_is_a_ballot_not_a_transition() -> None:
+    request = make_request(
+        quorum=Quorum(required=2, approvers=("a", "b", "c")),
+        approvals_count=0,
+    )
+
+    decision = decide(request, Event.APPROVE, 0)
+
+    assert decision.to_status is None
+    assert decision.applied is False
+    assert decision.from_status is Status.PENDING
+
+
+def test_approval_reaching_quorum_is_terminal() -> None:
+    request = make_request(
+        quorum=Quorum(required=2, approvers=("a", "b", "c")),
+        approvals_count=1,
+    )
+
+    decision = decide(request, Event.APPROVE, 0)
+
+    assert decision.to_status is Status.APPROVED
+    assert decision.applied is True
+
+
+def test_rejection_is_terminal_before_quorum_is_reached() -> None:
+    request = make_request(
+        quorum=Quorum(required=3, approvers=("a", "b", "c")),
+        approvals_count=0,
+    )
+
+    decision = decide(request, Event.REJECT, 0)
+
+    assert decision.to_status is Status.REJECTED
+    assert decision.applied is True

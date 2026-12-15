@@ -17,6 +17,8 @@ __all__ = [
     "RequestCancelled",
     "DigestMismatch",
     "RequestNotApproved",
+    "NotAnApprover",
+    "AlreadyVoted",
     "IntegrityError",
     "StillPending",
     "StoreBusy",
@@ -85,6 +87,42 @@ class RequestNotApproved(ApprovalError):
     """An execution payload was requested for a request that is not approved."""
 
     code: ClassVar[str] = "request_not_approved"
+
+
+class NotAnApprover(ApprovalError):
+    """The responder is not in the request's designated approver set."""
+
+    code: ClassVar[str] = "not_an_approver"
+
+    def __init__(self, *, request_id: str, actor: str) -> None:
+        self.request_id = request_id
+        self.actor = actor
+        super().__init__(
+            f"{actor!r} is not a designated approver for {request_id!r}",
+        )
+
+
+class AlreadyVoted(ApprovalError):
+    """This actor already has a ballot and the request is still pending."""
+
+    code: ClassVar[str] = "already_voted"
+
+    def __init__(
+        self,
+        *,
+        request_id: str,
+        actor: str,
+        approvals: int,
+        required: int,
+    ) -> None:
+        self.request_id = request_id
+        self.actor = actor
+        self.approvals = approvals
+        self.required = required
+        super().__init__(
+            f"{actor!r} already voted on {request_id!r} "
+            f"({approvals}/{required} approvals)",
+        )
 
 
 class IntegrityError(ApprovalError):

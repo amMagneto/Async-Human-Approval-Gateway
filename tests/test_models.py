@@ -10,10 +10,14 @@ from approval_gate.models import (
     Outcome,
     PendingPage,
     Proposal,
+    Quorum,
     Request,
     Status,
     Transition,
     VerifiedAction,
+    Vote,
+    VoteKind,
+    VoteReceipt,
 )
 
 from support import make_request
@@ -124,3 +128,98 @@ def test_pending_page_requests_are_domain_requests() -> None:
     request: Request = make_request()
     page = PendingPage(requests=[request], swept=0)
     assert page.requests[0].id == "req_1"
+
+
+def test_quorum_defaults_to_the_legacy_single_approver_mode() -> None:
+    quorum = Quorum()
+
+    assert quorum.required == 1
+    assert quorum.approvers == ()
+    assert quorum.designated is False
+    assert quorum.allows("anyone@corp") is True
+
+
+def test_designated_quorum_restricts_who_may_vote() -> None:
+    quorum = Quorum(required=2, approvers=("alice@corp", "bob@corp"))
+
+    assert quorum.designated is True
+    assert quorum.allows("alice@corp") is True
+    assert quorum.allows("mallory@evil") is False
+
+
+def test_request_quorum_counters_and_designation() -> None:
+    request = make_request(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+        approvals_count=1,
+    )
+
+    assert request.required_approvals == 2
+    assert request.approvals_remaining == 1
+    assert request.is_designated("bob@corp") is True
+    assert request.is_designated("mallory@evil") is False
+
+
+def test_request_approvals_remaining_never_goes_negative() -> None:
+    request = make_request(
+        quorum=Quorum(required=1, approvers=("alice@corp",)),
+        approvals_count=3,
+    )
+
+    assert request.approvals_remaining == 0
+
+
+def test_vote_and_vote_receipt_models_are_frozen() -> None:
+    vote = Vote(
+        seq=1,
+        request_id="req_1",
+        actor="alice@corp",
+        vote=VoteKind.APPROVE,
+        at_ms=1_234,
+        reason="looks good",
+        idempotency_key="alice-1",
+        request_fingerprint="b" * 64,
+    )
+    receipt = VoteReceipt(
+        request_id="req_1",
+        actor="alice@corp",
+        vote=VoteKind.APPROVE,
+        at_ms=1_234,
+        approvals=1,
+        rejections=0,
+        required=2,
+    )
+
+    assert vote.vote.value == "approve"
+    assert receipt.status is Status.PENDING
+    assert receipt.remaining == 1
+    assert receipt.replayed is False
+    with pytest.raises(FrozenInstanceError):
+        receipt.approvals = 2  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        vote.reason = "changed"  # type: ignore[misc]
+
+
+def test_vote_receipt_remaining_never_goes_negative() -> None:
+    receipt = VoteReceipt(
+        request_id="req_1",
+        actor="alice@corp",
+        vote=VoteKind.APPROVE,
+        at_ms=1_234,
+        approvals=3,
+        rejections=0,
+        required=2,
+    )
+
+    assert receipt.remaining == 0
+
+
+def test_proposal_policy_fields_default_to_no_policy() -> None:
+    request = make_request()
+    proposal = Proposal(request=request, deduplicated=False)
+
+    assert proposal.auto_approved is False
+    assert proposal.policy_rule_id is None
+    assert proposal.policy_reason is None

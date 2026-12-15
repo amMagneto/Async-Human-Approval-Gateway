@@ -18,18 +18,20 @@ from .clock import (
 )
 from .errors import (
     AlreadyDecided,
+    AlreadyVoted,
     ApprovalError,
     DigestMismatch,
     IdempotencyConflict,
     IntegrityError,
     InvalidRequest,
+    NotAnApprover,
     RequestCancelled,
     RequestExpired,
     RequestNotFound,
     StoreBusy,
 )
 from .gate import ApprovalGate
-from .models import Outcome, Request, Status
+from .models import Outcome, Request, Status, Vote, VoteReceipt
 from .payload import thaw_json
 from .presentation import (
     action_rows,
@@ -38,8 +40,11 @@ from .presentation import (
     format_remaining,
     format_utc,
     one_line,
+    quorum_label,
     safe_terminal,
     short_reference,
+    tally_line,
+    vote_line,
 )
 from .stores.sqlite import SqliteStore
 
@@ -281,6 +286,7 @@ def _show(gate: ApprovalGate, request_id: str) -> int:
             print(f"error: request {request_id!r} not found", file=sys.stderr)
             return _EXIT_NOT_FOUND
         outcome = gate.outcome(request_id)
+        votes = gate.votes(request_id)
     except ApprovalError as exc:
         return _report_error(exc)
 
@@ -292,6 +298,10 @@ def _show(gate: ApprovalGate, request_id: str) -> int:
     print(f"created_at: {_iso_time(request.created_at_ms)}")
     print(f"expires_at: {_iso_time(request.expires_at_ms)}")
     print(f"version: {request.version}")
+    print(f"quorum: {quorum_label(request.quorum)}")
+    if request.quorum.approvers:
+        print(f"approvers: {', '.join(request.quorum.approvers)}")
+    print(f"tally: {tally_line(request)}")
     if request.dedupe_key is not None:
         print(f"dedupe_key: {request.dedupe_key}")
     print(f"action_digest: {request.action_digest}")
@@ -304,6 +314,10 @@ def _show(gate: ApprovalGate, request_id: str) -> int:
             sort_keys=True,
         ),
     )
+    if votes:
+        print("votes:")
+        for vote in votes:
+            print(f"  {vote_line(vote)}")
     if outcome is not None:
         print("outcome:")
         print(f"  status: {outcome.status.value}")
@@ -438,7 +452,7 @@ def _review_request(
             _print_receipt(current, gate.outcome(request_id))
             return _EXIT_OK
 
-        _print_review_card(current, clock)
+        _print_review_card(current, clock, gate.votes(request_id))
         choice = _ask(
             input_fn,
             "Decision: [a]pprove [r]eject [s]kip [q]uit [?]details: ",
@@ -498,7 +512,7 @@ def _apply_review_decision(
     key = uuid.uuid4().hex
     try:
         if operation == "approve":
-            outcome = gate.approve(
+            result: Outcome | VoteReceipt = gate.approve(
                 request.id,
                 responder=responder,
                 expected_digest=request.action_digest,
@@ -506,7 +520,7 @@ def _apply_review_decision(
                 reason=reason,
             )
         else:
-            outcome = gate.reject(
+            result = gate.reject(
                 request.id,
                 responder=responder,
                 expected_digest=request.action_digest,
@@ -517,11 +531,18 @@ def _apply_review_decision(
         print(f"idempotency_key={key}", file=sys.stderr)
         return _report_error(exc)
 
-    _print_outcome(outcome, request)
+    if isinstance(result, VoteReceipt):
+        _print_vote_receipt(result, request)
+    else:
+        _print_outcome(result, request)
     return _EXIT_OK
 
 
-def _print_review_card(request: Request, clock: Clock) -> None:
+def _print_review_card(
+    request: Request,
+    clock: Clock,
+    votes: tuple[Vote, ...] = (),
+) -> None:
     print()
     print(f"Approval {short_reference(request.id)}")
     print(one_line(request.summary))
@@ -534,6 +555,14 @@ def _print_review_card(request: Request, clock: Clock) -> None:
         f"Expires {format_utc(request.expires_at_ms)} "
         f"({format_remaining(clock.now_ms(), request.expires_at_ms)})",
     )
+    print(f"Quorum: {quorum_label(request.quorum)}")
+    if request.quorum.approvers:
+        print(f"Approvers: {', '.join(request.quorum.approvers)}")
+    print(f"Votes: {tally_line(request)}")
+    if votes:
+        print("Recorded ballots:")
+        for vote in votes:
+            print(f"  {vote_line(vote)}")
     print()
     for row in action_rows(request.action):
         if row.block:
@@ -547,12 +576,29 @@ def _print_review_card(request: Request, clock: Clock) -> None:
     print()
 
 
+def _print_vote_receipt(receipt: VoteReceipt, request: Request) -> None:
+    suffix = " (replayed)" if receipt.replayed else ""
+    print(
+        f"approval recorded {receipt.request_id}{suffix} "
+        f"({receipt.approvals}/{receipt.required})",
+    )
+    print(f"  summary: {one_line(request.summary)}")
+    print(
+        f"  ballot: {receipt.actor} at {format_utc(receipt.at_ms)}",
+    )
+    print(
+        f"  still pending: {receipt.remaining} more approval(s) required",
+    )
+
+
 def _print_details(request: Request) -> None:
     print("Technical details")
     print(f"  request_id: {request.id}")
     print(f"  action_digest: {request.action_digest}")
     print(f"  payload_fingerprint: {digest_fingerprint(request.action_digest)}")
     print(f"  status: {request.status.value}")
+    print(f"  quorum: {quorum_label(request.quorum)}")
+    print(f"  tally: {tally_line(request)}")
     print(f"  created_at: {format_utc(request.created_at_ms)}")
     print(f"  expires_at: {format_utc(request.expires_at_ms)}")
     print(f"  version: {request.version}")
@@ -653,8 +699,9 @@ def _decide(
         return _EXIT_INVALID
 
     try:
+        result: Outcome | VoteReceipt
         if operation == "approve":
-            outcome = gate.approve(
+            result = gate.approve(
                 arguments.request_id,
                 responder=arguments.responder,
                 expected_digest=arguments.expected_digest,
@@ -662,7 +709,7 @@ def _decide(
                 reason=arguments.reason,
             )
         elif operation == "reject":
-            outcome = gate.reject(
+            result = gate.reject(
                 arguments.request_id,
                 responder=arguments.responder,
                 expected_digest=arguments.expected_digest,
@@ -670,7 +717,7 @@ def _decide(
                 reason=arguments.reason,
             )
         elif operation == "cancel":
-            outcome = gate.cancel(
+            result = gate.cancel(
                 arguments.request_id,
                 actor=arguments.actor,
                 idempotency_key=key,
@@ -682,8 +729,15 @@ def _decide(
     except ApprovalError as exc:
         return _report_error(exc)
 
-    suffix = " (replayed)" if outcome.replayed else ""
-    print(f"{outcome.status.value} {outcome.request_id}{suffix}")
+    if isinstance(result, VoteReceipt):
+        suffix = " (replayed)" if result.replayed else ""
+        print(
+            f"approval recorded {result.request_id}{suffix} "
+            f"({result.approvals}/{result.required}); still pending",
+        )
+        return _EXIT_OK
+    suffix = " (replayed)" if result.replayed else ""
+    print(f"{result.status.value} {result.request_id}{suffix}")
     return _EXIT_OK
 
 
@@ -698,13 +752,13 @@ def _report_error(exc: ApprovalError) -> int:
         )
     if isinstance(exc, RequestNotFound):
         return _EXIT_NOT_FOUND
-    if isinstance(exc, (IdempotencyConflict, AlreadyDecided)):
+    if isinstance(exc, (IdempotencyConflict, AlreadyDecided, AlreadyVoted)):
         return _EXIT_CONFLICT
     if isinstance(exc, (RequestExpired, RequestCancelled)):
         return _EXIT_EXPIRED
     if isinstance(exc, DigestMismatch):
         return _EXIT_DIGEST_MISMATCH
-    if isinstance(exc, InvalidRequest):
+    if isinstance(exc, (InvalidRequest, NotAnApprover)):
         return _EXIT_INVALID
     if isinstance(exc, (IntegrityError, StoreBusy)):
         return _EXIT_ERROR
@@ -715,7 +769,8 @@ def _format_request_line(request: Request) -> str:
     return (
         f"{request.id}  {request.status.value}  "
         f"expires={_iso_time(request.expires_at_ms)}  "
-        f"workflow={request.workflow_id}  {request.summary}"
+        f"workflow={request.workflow_id}  "
+        f"[{tally_line(request)}]  {request.summary}"
     )
 
 

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import Outcome, Request, Transition
+from .models import Outcome, Proposal, Request, Transition, Vote
 from .payload import thaw_json
 
-__all__ = ["request_to_dict", "outcome_to_dict", "transition_to_dict"]
+__all__ = [
+    "request_to_dict",
+    "outcome_to_dict",
+    "transition_to_dict",
+    "vote_to_dict",
+    "proposal_to_dict",
+]
 
 
 def request_to_dict(request: Request) -> dict[str, Any]:
@@ -24,6 +30,10 @@ def request_to_dict(request: Request) -> dict[str, Any]:
         "expires_at_ms": request.expires_at_ms,
         "version": request.version,
         "overdue": request.overdue,
+        "quorum": request.quorum.required,
+        "approvers": list(request.quorum.approvers),
+        "approvals_count": request.approvals_count,
+        "rejections_count": request.rejections_count,
     }
 
 
@@ -51,3 +61,27 @@ def transition_to_dict(transition: Transition) -> dict[str, Any]:
         "idempotency_key": transition.idempotency_key,
         "request_fingerprint": transition.request_fingerprint,
     }
+
+
+def vote_to_dict(vote: Vote) -> dict[str, Any]:
+    return {
+        "seq": vote.seq,
+        "request_id": vote.request_id,
+        "actor": vote.actor,
+        "vote": vote.vote.value,
+        "at_ms": vote.at_ms,
+        "reason": vote.reason,
+    }
+
+
+def proposal_to_dict(proposal: Proposal) -> dict[str, Any]:
+    data = request_to_dict(proposal.request)
+    data.update(
+        {
+            "deduplicated": proposal.deduplicated,
+            "auto_approved": proposal.auto_approved,
+            "policy_rule_id": proposal.policy_rule_id,
+            "policy_reason": proposal.policy_reason,
+        },
+    )
+    return data

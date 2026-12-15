@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .models import Request
+from .models import Quorum, Request, Vote
 from .payload import FrozenJSON, thaw_json
 
 __all__ = [
@@ -23,8 +23,11 @@ __all__ = [
     "format_remaining",
     "format_utc",
     "one_line",
+    "quorum_label",
     "safe_terminal",
     "short_reference",
+    "tally_line",
+    "vote_line",
 ]
 
 
@@ -188,6 +191,40 @@ def format_remaining(now_ms: int, expires_at_ms: int) -> str:
     if hours < 48:
         return f"in {hours}h {minutes % 60}m"
     return f"in {hours // 24}d {hours % 24}h"
+
+
+def quorum_label(quorum: Quorum) -> str:
+    """Describe how many approvals are needed, and from how many people."""
+
+    if quorum.approvers:
+        return f"{quorum.required} of {len(quorum.approvers)}"
+    return "1 (any responder)"
+
+
+def tally_line(request: Request) -> str:
+    """Summarize the current ballot count for a request."""
+
+    approvals = f"{request.approvals_count}/{request.quorum.required} approvals"
+    rejections = f"{request.rejections_count} rejection"
+    if request.rejections_count != 1:
+        rejections += "s"
+    if request.quorum.approvers:
+        return (
+            f"{approvals}, {rejections} "
+            f"({len(request.quorum.approvers)} approvers)"
+        )
+    return f"{approvals}, {rejections}"
+
+
+def vote_line(vote: Vote) -> str:
+    """Render one recorded ballot for a terminal or web surface."""
+
+    verdict = "approved" if vote.vote.value == "approve" else "rejected"
+    reason = "" if vote.reason is None else f" - {one_line(vote.reason)}"
+    return (
+        f"{one_line(vote.actor)} {verdict} "
+        f"at {format_utc(vote.at_ms)}{reason}"
+    )
 
 
 def _format_value(value: Any) -> str:

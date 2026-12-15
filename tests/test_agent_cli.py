@@ -15,8 +15,9 @@ from approval_gate.clock import (
     SeqIds,
 )
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Outcome, Request, Status
+from approval_gate.models import Outcome, Quorum, Request, Status
 from approval_gate.payload import thaw_json
+from approval_gate.policy import AutoApproveRule, PolicyEngine
 from approval_gate.stores import SqliteStore
 from examples import agent_cli
 
@@ -511,3 +512,207 @@ def test_wait_uses_the_injected_sleeper_when_a_decision_arrives(
     )
     assert "approved req_1" in capsys.readouterr().out
     assert agent.sleeper.sleeps == [1.0]
+
+
+def test_propose_with_quorum_flags_prints_the_tally(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        propose(
+            agent,
+            extra=(
+                "--quorum",
+                "2",
+                "--approver",
+                "alice@corp",
+                "--approver",
+                "bob@corp",
+                "--approver",
+                "carol@corp",
+            ),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "status=pending" in output
+    assert "quorum=2 of 3" in output
+    assert "tally=0/2 approvals, 0 rejections (3 approvers)" in output
+    assert "auto_approved=false" in output
+
+    request = agent.get("req_1")
+    assert request is not None
+    assert request.quorum == Quorum(
+        required=2,
+        approvers=("alice@corp", "bob@corp", "carol@corp"),
+    )
+
+
+def test_propose_json_includes_quorum_counts_and_policy_fields(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        propose(
+            agent,
+            extra=(
+                "--quorum",
+                "2",
+                "--approver",
+                "alice@corp",
+                "--approver",
+                "bob@corp",
+                "--json",
+            ),
+        )
+        == 0
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["quorum"] == 2
+    assert payload["approvers"] == ["alice@corp", "bob@corp"]
+    assert payload["approvals_count"] == 0
+    assert payload["rejections_count"] == 0
+    assert payload["auto_approved"] is False
+    assert payload["policy_rule_id"] is None
+    assert payload["policy_reason"] is None
+
+
+def test_propose_rejects_an_invalid_quorum(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert propose(agent, extra=("--quorum", "0")) == 7
+
+    assert "error:" in capsys.readouterr().err
+    assert agent.get("req_1") is None
+
+
+def test_status_reports_the_current_tally(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        propose(
+            agent,
+            extra=(
+                "--quorum",
+                "2",
+                "--approver",
+                "alice@corp",
+                "--approver",
+                "bob@corp",
+                "--approver",
+                "carol@corp",
+            ),
+        )
+        == 0
+    )
+    capsys.readouterr()
+    request = agent.get("req_1")
+    assert request is not None
+    agent.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    assert agent.run("status", request.id) == 6
+
+    output = capsys.readouterr().out
+    assert "pending req_1" in output
+    assert "quorum=2 of 3" in output
+    assert "tally=1/2 approvals, 0 rejections (3 approvers)" in output
+
+
+def test_status_json_reports_tally_counts(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        propose(
+            agent,
+            extra=(
+                "--quorum",
+                "2",
+                "--approver",
+                "alice@corp",
+                "--approver",
+                "bob@corp",
+            ),
+        )
+        == 0
+    )
+    capsys.readouterr()
+    request = agent.get("req_1")
+    assert request is not None
+    agent.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    assert agent.run("status", request.id, "--json") == 6
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "pending"
+    assert payload["quorum"] == 2
+    assert payload["approvers"] == ["alice@corp", "bob@corp"]
+    assert payload["approvals_count"] == 1
+    assert payload["rejections_count"] == 0
+
+
+def test_propose_reports_policy_auto_approval(
+    agent: AgentCliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    engine = PolicyEngine(
+        (
+            AutoApproveRule(
+                rule_id="read-only",
+                reason="safe read",
+                field_equals={"tool": "read_file"},
+            ),
+        ),
+    )
+
+    assert (
+        agent_cli.main(
+            [
+                "--db",
+                str(agent.db),
+                "propose",
+                "--workflow",
+                "wf_demo",
+                "--summary",
+                "Read a file",
+                "--action",
+                '{"tool":"read_file","path":"/tmp/report.txt"}',
+            ],
+            clock=agent.clock,
+            ids=agent.ids,
+            sync_sleeper=agent.sleeper,
+            async_sleeper=agent.async_sleeper,
+            policy_engine=engine,
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "status=approved" in output
+    assert "quorum=1 (any responder)" in output
+    assert "tally=0/1 approvals, 0 rejections" in output
+    assert "auto_approved=true" in output
+    assert "policy_rule_id=read-only" in output
+    assert "policy_reason=safe read" in output
+
+    request = agent.get("req_1")
+    assert request is not None
+    assert request.status is Status.APPROVED
+    assert agent.gate.votes(request.id) == ()
+    outcome = agent.outcome(request.id)
+    assert outcome is not None
+    assert outcome.actor == "system:policy"

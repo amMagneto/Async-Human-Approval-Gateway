@@ -15,10 +15,20 @@ from pathlib import Path
 
 from ..clock import Clock
 from ..errors import IntegrityError, StoreBusy
-from ..models import Outcome, Request, Status, Transition
+from ..models import (
+    Outcome,
+    Quorum,
+    Request,
+    Status,
+    Transition,
+    Vote,
+    VoteKind,
+)
 from ..payload import freeze_canonical_action, sha256_hex
-from ..state import EXPIRY_ACTOR, EXPIRY_REASON, Event
+from ..state import EXPIRY_ACTOR, EXPIRY_REASON, Event, decide
 from .base import (
+    POLICY_ACTOR,
+    AutoApproval,
     NewRequest,
     ProposeResult,
     ResponseCommand,
@@ -26,16 +36,32 @@ from .base import (
     ResponseResult,
     Store,
     SweepResult,
+    auto_approval_identity,
     outcome_from_transition,
     response_kind_for_terminal,
     target_status,
+    validate_quorum,
 )
+from .migrations import migrate_1_to_2
 
 __all__ = ["SqliteStore", "SCHEMA_VERSION"]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SWEEP_BATCH = 1_000
 _PROPOSAL_ATTEMPTS = 3
+
+_REQUEST_SELECT = """
+    SELECT r.*,
+           (
+               SELECT COUNT(*) FROM votes v
+               WHERE v.request_id = r.id AND v.vote = 'approve'
+           ) AS approvals_count,
+           (
+               SELECT COUNT(*) FROM votes v
+               WHERE v.request_id = r.id AND v.vote = 'reject'
+           ) AS rejections_count
+    FROM requests r
+"""
 
 
 class SqliteStore(Store):
@@ -51,6 +77,7 @@ class SqliteStore(Store):
         self._initialize()
 
     def propose(self, command: NewRequest) -> ProposeResult:
+        validate_quorum(command.quorum)
         transitions: list[Transition] = []
 
         for _ in range(_PROPOSAL_ATTEMPTS):
@@ -62,7 +89,10 @@ class SqliteStore(Store):
                     if existing is not None:
                         if existing["expires_at_ms"] > now_ms:
                             return ProposeResult(
-                                request=self._row_to_request(existing),
+                                request=self._row_to_request(
+                                    connection,
+                                    existing,
+                                ),
                                 deduplicated=True,
                                 transitions=tuple(transitions),
                             )
@@ -85,12 +115,32 @@ class SqliteStore(Store):
                         raise
                     if winner["expires_at_ms"] > now_ms:
                         return ProposeResult(
-                            request=self._row_to_request(winner),
+                            request=self._row_to_request(connection, winner),
                             deduplicated=True,
                             transitions=tuple(transitions),
                         )
                     # The obsolete winner is expired at the top of the retry.
                     continue
+
+                policy_transition = self._apply_auto_approval(
+                    connection,
+                    command,
+                    request,
+                    now_ms,
+                )
+                if policy_transition is not None:
+                    transitions.append(policy_transition)
+                    updated = self._load_row(connection, request.id)
+                    if updated is None:
+                        raise IntegrityError(
+                            "request disappeared after auto-approval",
+                        )
+                    return ProposeResult(
+                        request=self._row_to_request(connection, updated),
+                        deduplicated=False,
+                        transitions=tuple(transitions),
+                        auto_approval=command.auto_approval,
+                    )
 
                 return ProposeResult(
                     request=request,
@@ -103,7 +153,10 @@ class SqliteStore(Store):
     def get(self, request_id: str) -> Request | None:
         with self._read_tx() as connection:
             row = self._load_row(connection, request_id)
-            return None if row is None else self._row_to_request(row)
+            return None if row is None else self._row_to_request(
+                connection,
+                row,
+            )
 
     def list(
         self,
@@ -118,12 +171,12 @@ class SqliteStore(Store):
         status_value = None if status is None else status.value
         with self._read_tx() as connection:
             rows = connection.execute(
-                """
-                SELECT * FROM requests
-                WHERE (? IS NULL OR status = ?)
-                  AND (? IS NULL OR workflow_id = ?)
-                  AND (? IS NULL OR expires_at_ms > ?)
-                ORDER BY created_at_ms DESC, id ASC
+                _REQUEST_SELECT
+                + """
+                WHERE (? IS NULL OR r.status = ?)
+                  AND (? IS NULL OR r.workflow_id = ?)
+                  AND (? IS NULL OR r.expires_at_ms > ?)
+                ORDER BY r.created_at_ms DESC, r.id ASC
                 LIMIT ?
                 """,
                 (
@@ -136,14 +189,16 @@ class SqliteStore(Store):
                     limit,
                 ),
             ).fetchall()
-            return [self._row_to_request(row) for row in rows]
+            return [
+                self._row_to_request(connection, row) for row in rows
+            ]
 
     def outcome(self, request_id: str) -> Outcome | None:
         with self._read_tx() as connection:
             row = self._load_row(connection, request_id)
             if row is None or row["status"] == Status.PENDING.value:
                 return None
-            request = self._row_to_request(row)
+            request = self._row_to_request(connection, row)
             transition_row = self._load_transition_row(
                 connection,
                 request_id,
@@ -159,6 +214,18 @@ class SqliteStore(Store):
         with self._read_tx() as connection:
             row = self._load_transition_row(connection, request_id)
             return None if row is None else self._transition_from_row(row)
+
+    def list_votes(self, request_id: str) -> tuple[Vote, ...]:
+        with self._read_tx() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM votes
+                WHERE request_id = ?
+                ORDER BY seq ASC
+                """,
+                (request_id,),
+            ).fetchall()
+            return tuple(self._vote_from_row(row) for row in rows)
 
     def sweep(self, *, request_id: str | None = None) -> SweepResult:
         if request_id is not None:
@@ -203,6 +270,50 @@ class SqliteStore(Store):
             if row is None:
                 return ResponseResult(ResponseKind.NOT_FOUND)
 
+            request = self._row_to_request(connection, row)
+            required = request.quorum.required
+
+            prior_vote_row = connection.execute(
+                """
+                SELECT * FROM votes
+                WHERE request_id = ? AND idempotency_key = ?
+                """,
+                (command.request_id, command.idempotency_key),
+            ).fetchone()
+            if prior_vote_row is not None:
+                prior_vote = self._vote_from_row(prior_vote_row)
+                if (
+                    prior_vote.request_fingerprint
+                    != command.fingerprint
+                ):
+                    return ResponseResult(
+                        ResponseKind.IDEMPOTENCY_CONFLICT,
+                    )
+                transition_row = self._load_transition_row(
+                    connection,
+                    command.request_id,
+                )
+                if (
+                    transition_row is not None
+                    and transition_row["idempotency_key"]
+                    == command.idempotency_key
+                ):
+                    return ResponseResult(
+                        kind=ResponseKind.REPLAYED,
+                        outcome=outcome_from_transition(
+                            request,
+                            self._transition_from_row(transition_row),
+                            replayed=True,
+                        ),
+                    )
+                return ResponseResult(
+                    kind=ResponseKind.VOTE_REPLAYED,
+                    vote=prior_vote,
+                    approvals=request.approvals_count,
+                    rejections=request.rejections_count,
+                    required=required,
+                )
+
             prior_row = connection.execute(
                 """
                 SELECT * FROM transitions
@@ -213,8 +324,9 @@ class SqliteStore(Store):
             if prior_row is not None:
                 prior = self._transition_from_row(prior_row)
                 if prior.request_fingerprint != command.fingerprint:
-                    return ResponseResult(ResponseKind.IDEMPOTENCY_CONFLICT)
-                request = self._row_to_request(row)
+                    return ResponseResult(
+                        ResponseKind.IDEMPOTENCY_CONFLICT,
+                    )
                 return ResponseResult(
                     kind=ResponseKind.REPLAYED,
                     outcome=outcome_from_transition(
@@ -230,13 +342,24 @@ class SqliteStore(Store):
             if now_ms >= row["expires_at_ms"]:
                 transition = self._expire_row(connection, row, now_ms)
                 if transition is not None:
-                    updated_row = self._load_row(connection, command.request_id)
+                    updated_row = self._load_row(
+                        connection,
+                        command.request_id,
+                    )
                     if updated_row is None:
-                        raise IntegrityError("request disappeared after expiry")
-                    request = self._row_to_request(updated_row)
+                        raise IntegrityError(
+                            "request disappeared after expiry",
+                        )
+                    request = self._row_to_request(
+                        connection,
+                        updated_row,
+                    )
                     return ResponseResult(
                         kind=ResponseKind.EXPIRED,
-                        outcome=outcome_from_transition(request, transition),
+                        outcome=outcome_from_transition(
+                            request,
+                            transition,
+                        ),
                         transition=transition,
                     )
                 fresh = self._load_row(connection, command.request_id)
@@ -250,7 +373,56 @@ class SqliteStore(Store):
             ):
                 return ResponseResult(ResponseKind.DIGEST_MISMATCH)
 
-            target = target_status(command.operation)
+            if command.operation in (Event.APPROVE, Event.REJECT):
+                if not request.is_designated(command.actor):
+                    return ResponseResult(ResponseKind.NOT_AN_APPROVER)
+                existing_vote = connection.execute(
+                    """
+                    SELECT 1 FROM votes
+                    WHERE request_id = ? AND actor = ?
+                    """,
+                    (command.request_id, command.actor),
+                ).fetchone()
+                if existing_vote is not None:
+                    return ResponseResult(
+                        kind=ResponseKind.ALREADY_VOTED,
+                        approvals=request.approvals_count,
+                        rejections=request.rejections_count,
+                        required=required,
+                    )
+
+            decision = decide(request, command.operation, now_ms)
+            vote: Vote | None = None
+            if command.operation in (Event.APPROVE, Event.REJECT):
+                vote = self._insert_vote(
+                    connection,
+                    request_id=command.request_id,
+                    actor=command.actor,
+                    vote=VoteKind(command.operation.value),
+                    at_ms=now_ms,
+                    reason=command.reason,
+                    idempotency_key=command.idempotency_key,
+                    request_fingerprint=command.fingerprint,
+                )
+
+            if decision.to_status is None:
+                updated_request = self._row_to_request(
+                    connection,
+                    self._load_row_required(connection, command.request_id),
+                )
+                if vote is None:
+                    raise IntegrityError(
+                        "non-terminal decision recorded no vote",
+                    )
+                return ResponseResult(
+                    kind=ResponseKind.VOTE_RECORDED,
+                    vote=vote,
+                    approvals=updated_request.approvals_count,
+                    rejections=updated_request.rejections_count,
+                    required=required,
+                )
+
+            target = decision.to_status
             cursor = connection.execute(
                 """
                 UPDATE requests
@@ -262,10 +434,8 @@ class SqliteStore(Store):
                 (target.value, command.request_id, now_ms),
             )
             if cursor.rowcount != 1:
-                fresh = self._load_row(connection, command.request_id)
-                if fresh is None:
-                    return ResponseResult(ResponseKind.NOT_FOUND)
-                return self._classify(connection, fresh)
+                # Roll back the vote rather than commit a split-brain tally.
+                raise StoreBusy("request changed concurrently; retry")
 
             transition = self._insert_transition(
                 connection,
@@ -280,11 +450,21 @@ class SqliteStore(Store):
             updated_row = self._load_row(connection, command.request_id)
             if updated_row is None:
                 raise IntegrityError("request disappeared after update")
-            request = self._row_to_request(updated_row)
+            updated_request = self._row_to_request(
+                connection,
+                updated_row,
+            )
             return ResponseResult(
                 kind=ResponseKind.APPLIED,
-                outcome=outcome_from_transition(request, transition),
+                outcome=outcome_from_transition(
+                    updated_request,
+                    transition,
+                ),
                 transition=transition,
+                vote=vote,
+                approvals=updated_request.approvals_count,
+                rejections=updated_request.rejections_count,
+                required=required,
             )
 
     def close(self) -> None:
@@ -297,6 +477,8 @@ class SqliteStore(Store):
                 for statement in _schema_statements():
                     connection.execute(statement)
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version == 1:
+                migrate_1_to_2(connection)
             elif version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported schema version {version}; "
@@ -392,6 +574,7 @@ class SqliteStore(Store):
             created_at_ms=now_ms,
             expires_at_ms=now_ms + command.ttl_ms,
             version=0,
+            quorum=command.quorum,
         )
 
     def _insert_request(
@@ -404,8 +587,8 @@ class SqliteStore(Store):
             INSERT INTO requests (
                 id, workflow_id, dedupe_key, status, action_json,
                 action_digest, summary, requested_by, created_at_ms,
-                expires_at_ms, version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expires_at_ms, version, quorum_m
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request.id,
@@ -419,7 +602,57 @@ class SqliteStore(Store):
                 request.created_at_ms,
                 request.expires_at_ms,
                 request.version,
+                request.quorum.required,
             ),
+        )
+        if request.quorum.approvers:
+            connection.executemany(
+                """
+                INSERT INTO request_approvers (request_id, actor, ordinal)
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (request.id, actor, ordinal)
+                    for ordinal, actor in enumerate(
+                        request.quorum.approvers,
+                    )
+                ],
+            )
+
+    def _apply_auto_approval(
+        self,
+        connection: sqlite3.Connection,
+        command: NewRequest,
+        request: Request,
+        now_ms: int,
+    ) -> Transition | None:
+        auto: AutoApproval | None = command.auto_approval
+        if auto is None:
+            return None
+        cursor = connection.execute(
+            """
+            UPDATE requests
+            SET status = 'approved', version = version + 1
+            WHERE id = ? AND status = 'pending' AND expires_at_ms > ?
+            """,
+            (request.id, now_ms),
+        )
+        if cursor.rowcount != 1:
+            raise IntegrityError("policy approval could not be recorded")
+        key, fingerprint = auto_approval_identity(
+            request_id=request.id,
+            rule_id=auto.rule_id,
+            action_digest=request.action_digest,
+        )
+        return self._insert_transition(
+            connection,
+            request_id=request.id,
+            to_status=Status.APPROVED,
+            actor=POLICY_ACTOR,
+            reason=f"auto_approved: {auto.rule_id}: {auto.reason}",
+            at_ms=now_ms,
+            idempotency_key=key,
+            request_fingerprint=fingerprint,
         )
 
     def _find_pending_dedupe(
@@ -428,11 +661,11 @@ class SqliteStore(Store):
         command: NewRequest,
     ) -> sqlite3.Row | None:
         return connection.execute(
-            """
-            SELECT * FROM requests
-            WHERE workflow_id = ?
-              AND dedupe_key = ?
-              AND status = 'pending'
+            _REQUEST_SELECT
+            + """
+            WHERE r.workflow_id = ?
+              AND r.dedupe_key = ?
+              AND r.status = 'pending'
             """,
             (command.workflow_id, command.dedupe_key),
         ).fetchone()
@@ -443,9 +676,19 @@ class SqliteStore(Store):
         request_id: str,
     ) -> sqlite3.Row | None:
         return connection.execute(
-            "SELECT * FROM requests WHERE id = ?",
+            _REQUEST_SELECT + " WHERE r.id = ?",
             (request_id,),
         ).fetchone()
+
+    def _load_row_required(
+        self,
+        connection: sqlite3.Connection,
+        request_id: str,
+    ) -> sqlite3.Row:
+        row = self._load_row(connection, request_id)
+        if row is None:
+            raise IntegrityError(f"request {request_id!r} disappeared")
+        return row
 
     def _load_transition_row(
         self,
@@ -457,7 +700,26 @@ class SqliteStore(Store):
             (request_id,),
         ).fetchone()
 
-    def _row_to_request(self, row: sqlite3.Row) -> Request:
+    def _approvers_for(
+        self,
+        connection: sqlite3.Connection,
+        request_id: str,
+    ) -> tuple[str, ...]:
+        rows = connection.execute(
+            """
+            SELECT actor FROM request_approvers
+            WHERE request_id = ?
+            ORDER BY ordinal ASC
+            """,
+            (request_id,),
+        ).fetchall()
+        return tuple(row["actor"] for row in rows)
+
+    def _row_to_request(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+    ) -> Request:
         canonical = row["action_json"].encode("utf-8")
         if sha256_hex(canonical) != row["action_digest"]:
             raise IntegrityError(
@@ -480,6 +742,12 @@ class SqliteStore(Store):
             created_at_ms=row["created_at_ms"],
             expires_at_ms=row["expires_at_ms"],
             version=row["version"],
+            quorum=Quorum(
+                required=row["quorum_m"],
+                approvers=self._approvers_for(connection, row["id"]),
+            ),
+            approvals_count=row["approvals_count"],
+            rejections_count=row["rejections_count"],
         )
 
     def _transition_from_row(self, row: sqlite3.Row) -> Transition:
@@ -496,6 +764,22 @@ class SqliteStore(Store):
             actor=row["actor"],
             reason=row["reason"],
             at_ms=row["at_ms"],
+            idempotency_key=row["idempotency_key"],
+            request_fingerprint=row["request_fingerprint"],
+        )
+
+    def _vote_from_row(self, row: sqlite3.Row) -> Vote:
+        try:
+            vote = VoteKind(row["vote"])
+        except ValueError as exc:
+            raise IntegrityError("stored vote has an invalid kind") from exc
+        return Vote(
+            seq=row["seq"],
+            request_id=row["request_id"],
+            actor=row["actor"],
+            vote=vote,
+            at_ms=row["at_ms"],
+            reason=row["reason"],
             idempotency_key=row["idempotency_key"],
             request_fingerprint=row["request_fingerprint"],
         )
@@ -527,6 +811,49 @@ class SqliteStore(Store):
             at_ms=now_ms,
             idempotency_key=None,
             request_fingerprint=None,
+        )
+
+    def _insert_vote(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        request_id: str,
+        actor: str,
+        vote: VoteKind,
+        at_ms: int,
+        reason: str | None,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> Vote:
+        cursor = connection.execute(
+            """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                request_id,
+                actor,
+                vote.value,
+                at_ms,
+                reason,
+                idempotency_key,
+                request_fingerprint,
+            ),
+        )
+        seq = cursor.lastrowid
+        if seq is None:
+            raise IntegrityError("failed to read vote sequence")
+        return Vote(
+            seq=seq,
+            request_id=request_id,
+            actor=actor,
+            vote=vote,
+            at_ms=at_ms,
+            reason=reason,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
         )
 
     def _insert_transition(
@@ -587,7 +914,7 @@ class SqliteStore(Store):
         transition_row = self._load_transition_row(connection, row["id"])
         if transition_row is None:
             raise IntegrityError("terminal request has no transition")
-        request = self._row_to_request(row)
+        request = self._row_to_request(connection, row)
         return ResponseResult(
             kind=response_kind_for_terminal(status),
             outcome=outcome_from_transition(

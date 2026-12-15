@@ -14,7 +14,7 @@ from approval_gate.clock import (
     SeqIds,
 )
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Request, Status
+from approval_gate.models import Quorum, Request, Status
 from approval_gate.payload import thaw_json
 from approval_gate.presentation import short_reference
 from approval_gate.stores import SqliteStore
@@ -49,6 +49,7 @@ class ConsoleEnv:
         summary: str = "Commit the console work",
         workflow_id: str = "wf_demo",
         ttl: timedelta = timedelta(seconds=60),
+        quorum: Quorum | None = None,
     ) -> Request:
         return self.gate.propose(
             workflow_id=workflow_id,
@@ -61,6 +62,7 @@ class ConsoleEnv:
             summary=summary,
             requested_by="agent:planner",
             ttl=ttl,
+            quorum=quorum,
         ).request
 
 
@@ -607,3 +609,171 @@ def test_console_does_not_reach_into_the_action_after_storage(
     request = console.propose(action=action)
     action["message"] = "changed"
     assert thaw_json(request.action)["message"] == "original"
+
+
+def _quorum_2_of_3() -> Quorum:
+    return Quorum(
+        required=2,
+        approvers=("alice@corp", "bob@corp", "carol@corp"),
+    )
+
+
+def test_card_shows_quorum_approvers_tally_and_ballots(
+    console: ConsoleEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = console.propose(quorum=_quorum_2_of_3())
+    console.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+        reason="looks good",
+    )
+
+    assert (
+        console.run(
+            "--as",
+            "bob@corp",
+            answers=(f"show {request.id}", "quit"),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "Quorum: 2 of 3" in output
+    assert "Approvers: alice@corp, bob@corp, carol@corp" in output
+    assert "Votes: 1/2 approvals, 0 rejections (3 approvers)" in output
+    assert "Recorded ballots:" in output
+    assert "alice@corp approved" in output
+    assert "looks good" in output
+    assert "The agent is waiting" in output
+    assert console.gate.get(request.id).status is Status.PENDING
+
+
+def test_partial_approval_prints_a_pending_ballot_receipt(
+    console: ConsoleEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = console.propose(quorum=_quorum_2_of_3())
+
+    assert (
+        console.run(
+            "--as",
+            "alice@corp",
+            answers=(f"approve {request.id}", "y", "quit"),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert (
+        f"Approval recorded for {short_reference(request.id)} "
+        "(1 of 2); the request remains pending." in output
+    )
+    assert "ballot: alice@corp" in output
+    assert "remaining: 1 more approval(s) required" in output
+    assert "The agent may now verify" not in output
+
+    stored = console.gate.get(request.id)
+    assert stored is not None
+    assert stored.status is Status.PENDING
+    assert stored.approvals_count == 1
+    assert console.gate.outcome(request.id) is None
+    assert [vote.actor for vote in console.gate.votes(request.id)] == [
+        "alice@corp",
+    ]
+
+
+def test_second_approval_in_the_console_completes_the_quorum(
+    console: ConsoleEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = console.propose(quorum=_quorum_2_of_3())
+    console.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    assert (
+        console.run(
+            "--as",
+            "bob@corp",
+            answers=(f"approve {request.id}", "y", "quit"),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert f"approved {request.id}" in output
+    assert "actor: bob@corp" in output
+    assert "The agent may now verify" in output
+
+    stored = console.gate.get(request.id)
+    assert stored is not None
+    assert stored.status is Status.APPROVED
+    assert stored.approvals_count == 2
+    assert [vote.actor for vote in console.gate.votes(request.id)] == [
+        "alice@corp",
+        "bob@corp",
+    ]
+
+
+def test_undesignated_console_approver_casts_no_ballot(
+    console: ConsoleEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = console.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp"),
+        ),
+    )
+
+    assert (
+        console.run(
+            "--as",
+            "mallory@evil",
+            answers=(f"approve {request.id}", "y", "quit"),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "not a designated approver" in output
+    assert console.gate.votes(request.id) == ()
+    assert console.gate.get(request.id).status is Status.PENDING
+
+
+def test_console_ballot_on_a_decided_request_shows_the_outcome(
+    console: ConsoleEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = console.propose(quorum=_quorum_2_of_3())
+    for responder, key in (
+        ("alice@corp", "alice-1"),
+        ("bob@corp", "bob-1"),
+    ):
+        console.gate.approve(
+            request.id,
+            responder=responder,
+            expected_digest=request.action_digest,
+            idempotency_key=key,
+        )
+
+    assert (
+        console.run(
+            "--as",
+            "carol@corp",
+            answers=(f"approve {request.id}", "quit"),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "status: approved" in output
+    assert "actor: bob@corp" in output
+    assert "The agent may now verify" in output
+    assert len(console.gate.votes(request.id)) == 2

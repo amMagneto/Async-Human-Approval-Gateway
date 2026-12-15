@@ -10,18 +10,27 @@ import pytest
 from approval_gate.clock import SeqIds
 from approval_gate.errors import (
     AlreadyDecided,
+    AlreadyVoted,
     DigestMismatch,
     IdempotencyConflict,
     IntegrityError,
     InvalidRequest,
+    NotAnApprover,
     RequestCancelled,
     RequestExpired,
     RequestNotFound,
     RequestNotApproved,
 )
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Outcome, Status
+from approval_gate.models import (
+    Outcome,
+    Quorum,
+    Status,
+    VoteKind,
+    VoteReceipt,
+)
 from approval_gate.payload import MAX_ACTION_BYTES, canonicalize_action, thaw_json
+from approval_gate.policy import AutoApproveRule, PolicyEngine
 
 from support import GateEnv
 
@@ -742,3 +751,285 @@ def test_read_and_wait_arguments_are_validated(gate_env: GateEnv) -> None:
         gate_env.gate.wait("any", poll_interval=0)
     with pytest.raises(InvalidRequest):
         gate_env.gate.wait("any", poll_interval=float("inf"))
+
+
+def test_multi_approver_quorum_returns_receipt_then_outcome(
+    gate_env: GateEnv,
+) -> None:
+    proposal = gate_env.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+    )
+    request = proposal.request
+    assert request.required_approvals == 2
+    assert request.approvals_remaining == 2
+
+    first = gate_env.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+        reason="looks good",
+    )
+
+    assert isinstance(first, VoteReceipt)
+    assert first.status is Status.PENDING
+    assert first.actor == "alice@corp"
+    assert first.vote is VoteKind.APPROVE
+    assert first.approvals == 1
+    assert first.rejections == 0
+    assert first.required == 2
+    assert first.remaining == 1
+    assert first.replayed is False
+    assert gate_env.gate.get(request.id).status is Status.PENDING
+    assert gate_env.gate.outcome(request.id) is None
+
+    votes = gate_env.gate.votes(request.id)
+    assert len(votes) == 1
+    assert votes[0].actor == "alice@corp"
+    assert votes[0].reason == "looks good"
+
+    second = gate_env.gate.approve(
+        request.id,
+        responder="bob@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="bob-1",
+    )
+
+    assert isinstance(second, Outcome)
+    assert second.status is Status.APPROVED
+    assert second.actor == "bob@corp"
+    assert gate_env.gate.get(request.id).status is Status.APPROVED
+    assert [vote.actor for vote in gate_env.gate.votes(request.id)] == [
+        "alice@corp",
+        "bob@corp",
+    ]
+    verified = gate_env.gate.verified_action(second)
+    assert thaw_json(verified.action) == {}
+
+
+def test_replayed_ballot_returns_a_receipt(gate_env: GateEnv) -> None:
+    proposal = gate_env.propose(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+    )
+    request = proposal.request
+    gate_env.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    replay = gate_env.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    assert isinstance(replay, VoteReceipt)
+    assert replay.replayed is True
+    assert replay.approvals == 1
+    assert len(gate_env.gate.votes(request.id)) == 1
+
+
+def test_non_designated_responder_raises_not_an_approver(
+    gate_env: GateEnv,
+) -> None:
+    proposal = gate_env.propose(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+    )
+    request = proposal.request
+
+    with pytest.raises(NotAnApprover) as caught:
+        gate_env.gate.approve(
+            request.id,
+            responder="mallory@evil",
+            expected_digest=request.action_digest,
+            idempotency_key="mallory-1",
+        )
+
+    assert caught.value.code == "not_an_approver"
+    assert caught.value.request_id == request.id
+    assert caught.value.actor == "mallory@evil"
+    assert gate_env.gate.votes(request.id) == ()
+    assert gate_env.gate.get(request.id).status is Status.PENDING
+
+
+def test_second_ballot_with_a_new_key_raises_already_voted(
+    gate_env: GateEnv,
+) -> None:
+    proposal = gate_env.propose(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+    )
+    request = proposal.request
+    gate_env.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    with pytest.raises(AlreadyVoted) as caught:
+        gate_env.gate.approve(
+            request.id,
+            responder="alice@corp",
+            expected_digest=request.action_digest,
+            idempotency_key="alice-2",
+        )
+
+    assert caught.value.code == "already_voted"
+    assert caught.value.request_id == request.id
+    assert caught.value.actor == "alice@corp"
+    assert caught.value.approvals == 1
+    assert caught.value.required == 2
+
+
+def test_rejection_terminates_before_quorum(gate_env: GateEnv) -> None:
+    proposal = gate_env.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+    )
+    request = proposal.request
+    gate_env.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    outcome = gate_env.gate.reject(
+        request.id,
+        responder="carol@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="carol-1",
+        reason="not this version",
+    )
+
+    assert outcome.status is Status.REJECTED
+    assert outcome.actor == "carol@corp"
+    assert gate_env.gate.get(request.id).status is Status.REJECTED
+
+
+@pytest.mark.parametrize(
+    "quorum",
+    [
+        Quorum(required=0),
+        Quorum(required=2, approvers=("alice@corp",)),
+        Quorum(required=1, approvers=("alice@corp", "alice@corp")),
+    ],
+)
+def test_invalid_quorum_raises_invalid_request_before_storage(
+    gate_env: GateEnv,
+    quorum: Quorum,
+) -> None:
+    with pytest.raises(InvalidRequest):
+        gate_env.propose(quorum=quorum)
+
+    assert gate_env.store.list(limit=10) == []
+
+
+def test_votes_for_a_missing_request_raise_not_found(
+    gate_env: GateEnv,
+) -> None:
+    with pytest.raises(RequestNotFound):
+        gate_env.gate.votes("req_missing")
+    with pytest.raises(InvalidRequest):
+        gate_env.gate.votes("")
+
+
+def test_policy_auto_approval_skips_the_wait(gate_env: GateEnv) -> None:
+    engine = PolicyEngine(
+        (
+            AutoApproveRule(
+                rule_id="read-only-tools",
+                reason="action is a known read-only tool",
+                field_equals={"tool": "read_file"},
+            ),
+        ),
+    )
+
+    proposal = gate_env.propose(
+        action={"tool": "read_file", "path": "/tmp/report.txt"},
+        policy_engine=engine,
+    )
+
+    assert proposal.auto_approved is True
+    assert proposal.policy_rule_id == "read-only-tools"
+    assert proposal.policy_reason == "action is a known read-only tool"
+    assert proposal.request.status is Status.APPROVED
+    assert proposal.request.version == 1
+    assert proposal.request.approvals_count == 0
+    assert gate_env.gate.votes(proposal.request.id) == ()
+
+    transition = gate_env.store.get_transition(proposal.request.id)
+    assert transition is not None
+    assert transition.actor == "system:policy"
+    assert transition.reason == (
+        "auto_approved: read-only-tools: action is a known read-only tool"
+    )
+
+    outcome = gate_env.gate.wait(proposal.request.id, timeout=0)
+    assert outcome.status is Status.APPROVED
+    verified = gate_env.gate.verified_action(outcome)
+    assert thaw_json(verified.action) == {
+        "tool": "read_file",
+        "path": "/tmp/report.txt",
+    }
+
+
+def test_policy_does_not_auto_approve_a_pending_dedupe_hit(
+    gate_env: GateEnv,
+) -> None:
+    first = gate_env.propose(
+        action={"tool": "read_file"},
+        dedupe_key="read-report",
+    )
+    engine = PolicyEngine(
+        (
+            AutoApproveRule(
+                rule_id="read-only-tools",
+                reason="read-only",
+                required_true=("read_only",),
+            ),
+        ),
+    )
+
+    second = gate_env.propose(
+        action={"tool": "read_file", "read_only": True},
+        dedupe_key="read-report",
+        policy_engine=engine,
+    )
+
+    assert second.deduplicated is True
+    assert second.request.id == first.request.id
+    assert second.auto_approved is False
+    assert second.policy_rule_id is None
+    assert second.request.status is Status.PENDING
+
+
+def test_policy_rejection_criteria_do_not_match(gate_env: GateEnv) -> None:
+    engine = PolicyEngine(
+        (
+            AutoApproveRule(
+                rule_id="small-refund",
+                reason="refund below ten dollars",
+                predicate=lambda context: (
+                    context.action["currency"] == "USD"
+                    and context.action["amount"] <= 10
+                ),
+            ),
+        ),
+    )
+
+    proposal = gate_env.propose(
+        action={"tool": "refund", "currency": "USD", "amount": 11},
+        policy_engine=engine,
+    )
+
+    assert proposal.auto_approved is False
+    assert proposal.request.status is Status.PENDING

@@ -16,7 +16,7 @@ from approval_gate.clock import (
 )
 from approval_gate.cli import main
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Request, Status
+from approval_gate.models import Quorum, Request, Status
 from approval_gate.stores import SqliteStore
 
 
@@ -47,6 +47,7 @@ class CliEnv:
         ttl: timedelta = timedelta(seconds=60),
         action: dict[str, Any] | None = None,
         summary: str = "Send the customer email",
+        quorum: Quorum | None = None,
     ) -> Request:
         return self.gate.propose(
             workflow_id=workflow_id,
@@ -54,6 +55,7 @@ class CliEnv:
             summary=summary,
             requested_by="agent:planner",
             ttl=ttl,
+            quorum=quorum,
         ).request
 
 
@@ -896,3 +898,224 @@ def test_review_list_sweeps_overdue_and_filters_workflow(
     assert pending.id not in output
     assert "wf_b" in output
     assert cli.gate.get(overdue.id).status is Status.EXPIRED
+
+
+def _quorum_2_of_3() -> Quorum:
+    return Quorum(
+        required=2,
+        approvers=("alice@corp", "bob@corp", "carol@corp"),
+    )
+
+
+def test_approve_partial_ballot_prints_receipt_and_stays_pending(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+
+    assert (
+        cli.run(
+            "approve",
+            request.id,
+            "--responder",
+            "alice@corp",
+            "--digest",
+            request.action_digest,
+            "--reason",
+            "looks good",
+            "--idempotency-key",
+            "alice-1",
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert output.startswith(
+        f"approval recorded {request.id} (1/2); still pending",
+    )
+
+    stored = cli.gate.get(request.id)
+    assert stored is not None
+    assert stored.status is Status.PENDING
+    assert stored.approvals_count == 1
+    assert cli.store.get_transition(request.id) is None
+
+    votes = cli.gate.votes(request.id)
+    assert [vote.actor for vote in votes] == ["alice@corp"]
+    assert votes[0].reason == "looks good"
+
+
+def test_approve_replayed_ballot_prints_a_replayed_receipt(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+    arguments = (
+        "approve",
+        request.id,
+        "--responder",
+        "alice@corp",
+        "--digest",
+        request.action_digest,
+        "--idempotency-key",
+        "alice-1",
+    )
+
+    assert cli.run(*arguments) == 0
+    capsys.readouterr()
+
+    assert cli.run(*arguments) == 0
+    output = capsys.readouterr().out
+    assert output.startswith(
+        f"approval recorded {request.id} (replayed) (1/2); still pending",
+    )
+    assert len(cli.gate.votes(request.id)) == 1
+
+
+def test_second_ballot_with_a_new_key_exits_3(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+    assert (
+        cli.run(
+            "approve",
+            request.id,
+            "--responder",
+            "alice@corp",
+            "--digest",
+            request.action_digest,
+            "--idempotency-key",
+            "alice-1",
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        cli.run(
+            "approve",
+            request.id,
+            "--responder",
+            "alice@corp",
+            "--digest",
+            request.action_digest,
+            "--idempotency-key",
+            "alice-2",
+        )
+        == 3
+    )
+
+    error = capsys.readouterr().err
+    assert "already voted" in error
+    assert "(1/2 approvals)" in error
+    assert len(cli.gate.votes(request.id)) == 1
+
+
+def test_undesignated_responder_exits_6(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp"),
+        ),
+    )
+
+    assert (
+        cli.run(
+            "approve",
+            request.id,
+            "--responder",
+            "mallory@evil",
+            "--digest",
+            request.action_digest,
+            "--idempotency-key",
+            "mallory-1",
+        )
+        == 6
+    )
+
+    error = capsys.readouterr().err
+    assert "not a designated approver" in error
+    assert cli.gate.votes(request.id) == ()
+    assert cli.gate.get(request.id).status is Status.PENDING
+
+
+def test_show_prints_quorum_tally_and_ballots(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+    cli.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+        reason="looks good",
+    )
+
+    assert cli.run("show", request.id) == 0
+
+    output = capsys.readouterr().out
+    assert "quorum: 2 of 3" in output
+    assert "approvers: alice@corp, bob@corp, carol@corp" in output
+    assert "tally: 1/2 approvals, 0 rejections (3 approvers)" in output
+    assert "votes:" in output
+    assert "alice@corp approved" in output
+    assert "looks good" in output
+    assert "status: pending" in output
+
+
+def test_list_prints_the_current_tally(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+    cli.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+    )
+
+    assert cli.run("list") == 0
+
+    output = capsys.readouterr().out
+    assert "[1/2 approvals, 0 rejections (3 approvers)]" in output
+    assert request.id in output
+
+
+def test_review_card_shows_quorum_and_recorded_ballots(
+    cli: CliEnv,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = cli.propose(quorum=_quorum_2_of_3())
+    cli.gate.approve(
+        request.id,
+        responder="alice@corp",
+        expected_digest=request.action_digest,
+        idempotency_key="alice-1",
+        reason="looks good",
+    )
+
+    assert (
+        cli.run(
+            "review",
+            request.id,
+            "--responder",
+            "bob@corp",
+            input_fn=_answers("q"),
+            tty=True,
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "Quorum: 2 of 3" in output
+    assert "Approvers: alice@corp, bob@corp, carol@corp" in output
+    assert "Votes: 1/2 approvals, 0 rejections (3 approvers)" in output
+    assert "Recorded ballots:" in output
+    assert "alice@corp approved" in output
+    assert cli.gate.get(request.id).status is Status.PENDING

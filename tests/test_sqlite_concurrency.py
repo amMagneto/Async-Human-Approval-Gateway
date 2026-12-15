@@ -11,7 +11,7 @@ import pytest
 
 from approval_gate.clock import ManualClock
 from approval_gate.idempotency import operation_fingerprint
-from approval_gate.models import Status
+from approval_gate.models import Quorum, Status
 from approval_gate.stores import (
     ResponseCommand,
     ResponseKind,
@@ -292,3 +292,81 @@ store.close()
         check=True,
     )
     assert read.stdout.strip().splitlines()[-1] == "approved"
+
+
+def test_quorum_race_records_exactly_m_ballots_and_one_transition(
+    sqlite_harness: StoreHarness,
+) -> None:
+    request = sqlite_harness.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+        ttl_ms=3_600_000,
+    ).request
+    barrier = Barrier(3)
+
+    def worker(actor: str):
+        barrier.wait()
+        return sqlite_harness.respond(
+            request.id,
+            Event.APPROVE,
+            actor=actor,
+            idempotency_key=f"{actor}-1",
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(
+            pool.map(
+                worker,
+                ("alice@corp", "bob@corp", "carol@corp"),
+            ),
+        )
+
+    kinds = Counter(result.kind for result in results)
+    assert kinds[ResponseKind.APPLIED] == 1
+    assert kinds[ResponseKind.VOTE_RECORDED] == 1
+    assert kinds[ResponseKind.ALREADY_DECIDED] == 1
+
+    stored = sqlite_harness.store.get(request.id)
+    assert stored is not None
+    assert stored.status is Status.APPROVED
+    assert stored.approvals_count == 2
+    assert stored.version == 1
+
+    votes = sqlite_harness.store.list_votes(request.id)
+    assert len(votes) == 2
+    assert len({vote.actor for vote in votes}) == 2
+    transition = sqlite_harness.store.get_transition(request.id)
+    assert transition is not None
+    assert transition.to_status is Status.APPROVED
+
+
+def test_same_actor_racing_with_different_keys_casts_one_ballot(
+    sqlite_harness: StoreHarness,
+) -> None:
+    request = sqlite_harness.propose(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+        ttl_ms=3_600_000,
+    ).request
+    barrier = Barrier(2)
+
+    def worker(key: str):
+        barrier.wait()
+        return sqlite_harness.respond(
+            request.id,
+            Event.APPROVE,
+            actor="alice@corp",
+            idempotency_key=key,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(worker, "alice-1")
+        second = pool.submit(worker, "alice-2")
+        results = [first.result(), second.result()]
+
+    kinds = Counter(result.kind for result in results)
+    assert kinds[ResponseKind.VOTE_RECORDED] == 1
+    assert kinds[ResponseKind.ALREADY_VOTED] == 1
+    assert len(sqlite_harness.store.list_votes(request.id)) == 1
+    assert sqlite_harness.store.get(request.id).status is Status.PENDING

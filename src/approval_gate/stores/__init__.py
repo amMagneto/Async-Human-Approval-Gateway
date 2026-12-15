@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .base import (
+    POLICY_ACTOR,
+    AutoApproval,
     NewRequest,
     ProposeResult,
     ResponseCommand,
@@ -10,6 +12,8 @@ from .base import (
     ResponseResult,
     Store,
     SweepResult,
+    auto_approval_identity,
+    validate_quorum,
 )
 from .memory import MemoryStore
 from .sqlite import SCHEMA_VERSION, SqliteStore
@@ -22,6 +26,10 @@ __all__ = [
     "ResponseCommand",
     "ResponseKind",
     "ResponseResult",
+    "AutoApproval",
+    "POLICY_ACTOR",
+    "auto_approval_identity",
+    "validate_quorum",
     "MemoryStore",
     "SqliteStore",
     "SCHEMA_VERSION",

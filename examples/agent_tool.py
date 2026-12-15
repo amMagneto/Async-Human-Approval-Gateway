@@ -23,6 +23,8 @@ from approval_gate.errors import ApprovalError
 from approval_gate.gate import ApprovalGate
 from approval_gate.models import Status
 from approval_gate.payload import thaw_json
+from approval_gate.policy import AutoApproveRule, PolicyEngine
+from approval_gate.presentation import quorum_label, tally_line
 from approval_gate.stores.sqlite import SqliteStore
 
 __all__ = ["main"]
@@ -44,16 +46,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="demo only: approve automatically after one second",
     )
+    parser.add_argument(
+        "--policy-demo",
+        action="store_true",
+        help="demo only: auto-approve this exact tool through a policy rule",
+    )
     arguments = parser.parse_args(argv)
 
     clock = SystemClock()
     store = SqliteStore(arguments.db, clock=clock)
+    policy: PolicyEngine | None = None
+    if arguments.policy_demo:
+        policy = PolicyEngine(
+            (
+                AutoApproveRule(
+                    rule_id="demo-email-policy",
+                    reason="demo policy allows this outbound email",
+                    field_equals={"tool": "send_email"},
+                ),
+            ),
+        )
     gate = ApprovalGate(
         store=store,
         clock=clock,
         ids=UuidIds(),
         sync_sleeper=RealSyncSleeper(),
         async_sleeper=RealAsyncSleeper(),
+        policy_engine=policy,
     )
 
     proposal = gate.propose(
@@ -69,19 +88,31 @@ def main(argv: list[str] | None = None) -> int:
     print(f"digest: {request.action_digest}")
     print(f"summary: {request.summary}")
     print(f"status: {request.status.value}")
+    print(f"quorum: {quorum_label(request.quorum)}")
+    print(f"tally: {tally_line(request)}")
 
     if proposal.deduplicated:
         print("reused an existing pending proposal with the same dedupe key")
 
-    if arguments.auto_approve:
-        _schedule_demo_approval(gate, request.id, request.action_digest)
+    if proposal.auto_approved:
+        print(
+            f"auto-approved by policy {proposal.policy_rule_id}: "
+            f"{proposal.policy_reason}",
+        )
+        outcome = gate.outcome(request.id)
+        if outcome is None:
+            print("auto-approved request has no stored outcome")
+            return 1
+    else:
+        if arguments.auto_approve:
+            _schedule_demo_approval(gate, request.id, request.action_digest)
 
-    print("waiting for a human decision...")
-    try:
-        outcome = gate.wait(request.id, poll_interval=1.0, timeout=300)
-    except ApprovalError as exc:
-        print(f"wait failed: {exc}")
-        return 1
+        print("waiting for a human decision...")
+        try:
+            outcome = gate.wait(request.id, poll_interval=1.0, timeout=300)
+        except ApprovalError as exc:
+            print(f"wait failed: {exc}")
+            return 1
 
     print(f"decision: {outcome.status.value}")
     if outcome.status is not Status.APPROVED:

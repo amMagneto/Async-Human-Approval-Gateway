@@ -33,7 +33,6 @@ EXPIRY_ACTOR = "system:expiry"
 EXPIRY_REASON = "deadline_reached"
 
 _ACTION_TARGETS: dict[Event, Status] = {
-    Event.APPROVE: Status.APPROVED,
     Event.REJECT: Status.REJECTED,
     Event.CANCEL: Status.CANCELLED,
 }
@@ -72,6 +71,12 @@ def decide(request: Request, event: Event, now_ms: int) -> Decision:
         return Decision(from_status=current, to_status=Status.EXPIRED)
 
     if event is Event.EXPIRE:
+        return Decision(from_status=current, to_status=None)
+
+    if event is Event.APPROVE:
+        if request.approvals_count + 1 >= request.quorum.required:
+            return Decision(from_status=current, to_status=Status.APPROVED)
+        # The ballot is legal, but it does not terminate the request yet.
         return Decision(from_status=current, to_status=None)
 
     return Decision(from_status=current, to_status=_ACTION_TARGETS[event])

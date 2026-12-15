@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from approval_gate.models import Quorum, Vote, VoteKind
 from approval_gate.payload import canonicalize_action, freeze_canonical_action
 from approval_gate.presentation import (
     action_rows,
@@ -8,8 +9,11 @@ from approval_gate.presentation import (
     format_remaining,
     format_utc,
     one_line,
+    quorum_label,
     safe_terminal,
     short_reference,
+    tally_line,
+    vote_line,
 )
 
 from support import make_request
@@ -123,3 +127,97 @@ def test_one_line_removes_line_breaks_and_tabs() -> None:
 def test_canonical_json_text_is_the_stored_bytes() -> None:
     request = make_request()
     assert canonical_json_text(request) == "{}"
+
+
+def test_quorum_label_describes_designated_and_legacy_modes() -> None:
+    assert (
+        quorum_label(
+            Quorum(
+                required=2,
+                approvers=("alice@corp", "bob@corp", "carol@corp"),
+            ),
+        )
+        == "2 of 3"
+    )
+    assert quorum_label(Quorum()) == "1 (any responder)"
+
+
+def test_tally_line_reports_counts_and_the_designated_population() -> None:
+    request = make_request(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+        approvals_count=1,
+    )
+
+    assert (
+        tally_line(request)
+        == "1/2 approvals, 0 rejections (3 approvers)"
+    )
+
+    request = make_request(rejections_count=2)
+    assert tally_line(request) == "0/1 approvals, 2 rejections"
+
+
+def test_tally_line_uses_the_singular_for_one_rejection() -> None:
+    request = make_request(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+        approvals_count=1,
+        rejections_count=1,
+    )
+
+    assert (
+        tally_line(request)
+        == "1/2 approvals, 1 rejection (2 approvers)"
+    )
+
+
+def test_vote_line_renders_a_ballot_with_optional_reason() -> None:
+    vote = Vote(
+        seq=1,
+        request_id="req_1",
+        actor="alice@corp",
+        vote=VoteKind.APPROVE,
+        at_ms=1_000,
+        reason="looks good",
+        idempotency_key="alice-1",
+        request_fingerprint="b" * 64,
+    )
+
+    assert (
+        vote_line(vote)
+        == "alice@corp approved at 1970-01-01 00:00:01 UTC - looks good"
+    )
+
+    rejection = Vote(
+        seq=2,
+        request_id="req_1",
+        actor="bob@corp",
+        vote=VoteKind.REJECT,
+        at_ms=2_000,
+        reason=None,
+        idempotency_key="bob-1",
+        request_fingerprint="c" * 64,
+    )
+    assert (
+        vote_line(rejection)
+        == "bob@corp rejected at 1970-01-01 00:00:02 UTC"
+    )
+
+
+def test_vote_line_escapes_control_characters_in_actor_and_reason() -> None:
+    vote = Vote(
+        seq=1,
+        request_id="req_1",
+        actor="alice\x1b[31m@corp",
+        vote=VoteKind.APPROVE,
+        at_ms=1_000,
+        reason="a\x1b[31mb",
+        idempotency_key="alice-1",
+        request_fingerprint="b" * 64,
+    )
+
+    line = vote_line(vote)
+    assert "\x1b" not in line
+    assert "\\x1b" in line

@@ -18,11 +18,13 @@ from .clock import (
 )
 from .errors import (
     AlreadyDecided,
+    AlreadyVoted,
     ApprovalError,
     DigestMismatch,
     IdempotencyConflict,
     IntegrityError,
     InvalidRequest,
+    NotAnApprover,
     RequestCancelled,
     RequestExpired,
     RequestNotFound,
@@ -37,10 +39,14 @@ from .models import (
     Outcome,
     PendingPage,
     Proposal,
+    Quorum,
     Request,
     Status,
     Transition,
     VerifiedAction,
+    Vote,
+    VoteKind,
+    VoteReceipt,
 )
 from .payload import (
     FrozenJSON,
@@ -49,6 +55,7 @@ from .payload import (
     sha256_hex,
     thaw_json,
 )
+from .policy import AutoApproveRule, PolicyContext, PolicyEngine, PolicyMatch
 from .state import Decision, Event, decide
 from .stores import (
     MemoryStore,
@@ -86,12 +93,18 @@ __all__ = [
     "RequestCancelled",
     "DigestMismatch",
     "RequestNotApproved",
+    "NotAnApprover",
+    "AlreadyVoted",
     "IntegrityError",
     "StillPending",
     "StoreBusy",
     # models
     "Status",
     "TERMINAL",
+    "Quorum",
+    "VoteKind",
+    "Vote",
+    "VoteReceipt",
     "Request",
     "Transition",
     "Outcome",
@@ -107,6 +120,11 @@ __all__ = [
     # facade
     "ApprovalGate",
     "operation_fingerprint",
+    # policy
+    "PolicyContext",
+    "PolicyMatch",
+    "AutoApproveRule",
+    "PolicyEngine",
     # stores
     "Store",
     "MemoryStore",

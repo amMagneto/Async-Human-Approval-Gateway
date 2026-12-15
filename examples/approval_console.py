@@ -22,7 +22,7 @@ from approval_gate.clock import (
 )
 from approval_gate.errors import ApprovalError
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Outcome, Request, Status
+from approval_gate.models import Outcome, Request, Status, VoteReceipt
 from approval_gate.presentation import (
     action_rows,
     canonical_json_text,
@@ -30,8 +30,11 @@ from approval_gate.presentation import (
     format_remaining,
     format_utc,
     one_line,
+    quorum_label,
     safe_terminal,
     short_reference,
+    tally_line,
+    vote_line,
 )
 from approval_gate.stores.sqlite import SqliteStore
 
@@ -199,7 +202,7 @@ class ApprovalConsole:
 
         key = uuid.uuid4().hex
         try:
-            outcome = self._gate.approve(
+            result: Outcome | VoteReceipt = self._gate.approve(
                 request.id,
                 responder=self._responder,
                 expected_digest=request.action_digest,
@@ -208,8 +211,11 @@ class ApprovalConsole:
         except ApprovalError as exc:
             self._report_error(exc)
             return
+        if isinstance(result, VoteReceipt):
+            self._print_vote_receipt(result, request)
+            return
         self._selected_id = None
-        self._print_outcome(outcome, request)
+        self._print_outcome(result, request)
 
     def _reject(self, target: str | None, reason: str) -> None:
         request = self._resolve(target)
@@ -260,6 +266,10 @@ class ApprovalConsole:
             f"{digest_fingerprint(request.action_digest)}",
         )
         print(f"  status: {request.status.value}")
+        print(f"  quorum: {quorum_label(request.quorum)}")
+        if request.quorum.approvers:
+            print(f"  approvers: {', '.join(request.quorum.approvers)}")
+        print(f"  tally: {tally_line(request)}")
         print(f"  created_at: {format_utc(request.created_at_ms)}")
         print(f"  expires_at: {format_utc(request.expires_at_ms)}")
         print(f"  version: {request.version}")
@@ -359,6 +369,15 @@ class ApprovalConsole:
             f"Expires {format_utc(request.expires_at_ms)} "
             f"({format_remaining(now_ms, request.expires_at_ms)})",
         )
+        print(f"Quorum: {quorum_label(request.quorum)}")
+        if request.quorum.approvers:
+            print(f"Approvers: {', '.join(request.quorum.approvers)}")
+        print(f"Votes: {tally_line(request)}")
+        votes = self._gate.votes(request.id)
+        if votes:
+            print("Recorded ballots:")
+            for vote in votes:
+                print(f"  {vote_line(vote)}")
         print()
         for row in action_rows(request.action):
             if row.block:
@@ -431,6 +450,25 @@ class ApprovalConsole:
             print("The agent may now verify and execute the approved payload.")
         else:
             print("The agent will not execute this action.")
+        print()
+
+    def _print_vote_receipt(
+        self,
+        receipt: VoteReceipt,
+        request: Request,
+    ) -> None:
+        suffix = " (replayed)" if receipt.replayed else ""
+        print()
+        print(
+            f"Approval recorded for {short_reference(request.id)}{suffix} "
+            f"({receipt.approvals} of {receipt.required}); "
+            "the request remains pending.",
+        )
+        print(f"  ballot: {one_line(receipt.actor)}")
+        print(f"  recorded: {format_utc(receipt.at_ms)}")
+        print(
+            f"  remaining: {receipt.remaining} more approval(s) required",
+        )
         print()
 
     def _report_error(self, exc: ApprovalError) -> None:

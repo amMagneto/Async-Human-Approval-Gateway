@@ -9,10 +9,22 @@ from typing import Any
 from approval_gate.clock import FakeAsyncSleeper, FakeSyncSleeper, ManualClock
 from approval_gate.gate import ApprovalGate
 from approval_gate.idempotency import operation_fingerprint
-from approval_gate.models import Proposal, Request, Status
+from approval_gate.models import (
+    Proposal,
+    Quorum,
+    Request,
+    Status,
+)
 from approval_gate.payload import canonicalize_action, sha256_hex
+from approval_gate.policy import PolicyEngine
 from approval_gate.state import Event
-from approval_gate.stores import NewRequest, ProposeResult, ResponseResult, Store
+from approval_gate.stores import (
+    AutoApproval,
+    NewRequest,
+    ProposeResult,
+    ResponseResult,
+    Store,
+)
 
 
 def make_request(
@@ -21,6 +33,9 @@ def make_request(
     expires_at_ms: int = 10_000,
     created_at_ms: int = 0,
     version: int = 0,
+    quorum: Quorum | None = None,
+    approvals_count: int = 0,
+    rejections_count: int = 0,
 ) -> Request:
     canonical = b"{}"
     return Request(
@@ -36,6 +51,9 @@ def make_request(
         created_at_ms=created_at_ms,
         expires_at_ms=expires_at_ms,
         version=version,
+        quorum=Quorum() if quorum is None else quorum,
+        approvals_count=approvals_count,
+        rejections_count=rejections_count,
     )
 
 
@@ -58,6 +76,8 @@ class StoreHarness:
         ttl_ms: int = 60_000,
         dedupe_key: str | None = None,
         request_id: str | None = None,
+        quorum: Quorum | None = None,
+        auto_approval: AutoApproval | None = None,
     ) -> ProposeResult:
         if request_id is None:
             self._next_request += 1
@@ -73,6 +93,8 @@ class StoreHarness:
                 summary=summary,
                 requested_by=requested_by,
                 ttl_ms=ttl_ms,
+                quorum=Quorum() if quorum is None else quorum,
+                auto_approval=auto_approval,
             ),
         )
 
@@ -137,6 +159,8 @@ class GateEnv:
         requested_by: str = "agent:planner",
         ttl: timedelta = timedelta(seconds=60),
         dedupe_key: str | None = None,
+        quorum: Quorum | None = None,
+        policy_engine: PolicyEngine | None = None,
     ) -> Proposal:
         return self.gate.propose(
             workflow_id=workflow_id,
@@ -145,4 +169,6 @@ class GateEnv:
             requested_by=requested_by,
             ttl=ttl,
             dedupe_key=dedupe_key,
+            quorum=quorum,
+            policy_engine=policy_engine,
         )

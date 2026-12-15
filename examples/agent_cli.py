@@ -46,13 +46,16 @@ from approval_gate.errors import (
     StoreBusy,
 )
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Outcome, Request, Status
+from approval_gate.models import Outcome, Quorum, Request, Status
 from approval_gate.payload import thaw_json
+from approval_gate.policy import PolicyEngine
 from approval_gate.presentation import (
     digest_fingerprint,
     format_utc,
     one_line,
+    quorum_label,
     short_reference,
+    tally_line,
 )
 from approval_gate.stores.sqlite import SqliteStore
 
@@ -105,6 +108,19 @@ def build_parser() -> argparse.ArgumentParser:
     propose.add_argument("--ttl-seconds", type=float, default=3_600.0)
     propose.add_argument("--requested-by", default="agent:example")
     propose.add_argument("--dedupe-key")
+    propose.add_argument(
+        "--quorum",
+        type=int,
+        default=1,
+        help="distinct approvals required (default: 1)",
+    )
+    propose.add_argument(
+        "--approver",
+        action="append",
+        default=[],
+        metavar="ACTOR",
+        help="designate an approver; repeat for M-of-N quorum",
+    )
     propose.add_argument("--json", action="store_true")
 
     status = subparsers.add_parser(
@@ -132,6 +148,7 @@ def main(
     ids: IdGenerator | None = None,
     sync_sleeper: SyncSleeper | None = None,
     async_sleeper: AsyncSleeper | None = None,
+    policy_engine: PolicyEngine | None = None,
 ) -> int:
     parser = build_parser()
     arguments = parser.parse_args(argv)
@@ -143,6 +160,7 @@ def main(
         ids=ids or UuidIds(),
         sync_sleeper=sync_sleeper or RealSyncSleeper(),
         async_sleeper=async_sleeper or RealAsyncSleeper(),
+        policy_engine=policy_engine,
     )
 
     try:
@@ -173,6 +191,10 @@ def _propose(gate: ApprovalGate, arguments: argparse.Namespace) -> int:
             requested_by=arguments.requested_by,
             ttl=ttl,
             dedupe_key=arguments.dedupe_key,
+            quorum=Quorum(
+                required=arguments.quorum,
+                approvers=tuple(arguments.approver),
+            ),
         )
     except ApprovalError as exc:
         return _report_error(exc)
@@ -190,6 +212,13 @@ def _propose(gate: ApprovalGate, arguments: argparse.Namespace) -> int:
                 "action_digest": request.action_digest,
                 "expires_at_ms": request.expires_at_ms,
                 "deduplicated": proposal.deduplicated,
+                "quorum": request.quorum.required,
+                "approvers": list(request.quorum.approvers),
+                "approvals_count": request.approvals_count,
+                "rejections_count": request.rejections_count,
+                "auto_approved": proposal.auto_approved,
+                "policy_rule_id": proposal.policy_rule_id,
+                "policy_reason": proposal.policy_reason,
             },
         )
     else:
@@ -201,7 +230,13 @@ def _propose(gate: ApprovalGate, arguments: argparse.Namespace) -> int:
         print(f"requested_by={one_line(request.requested_by)}")
         print(f"expires={format_utc(request.expires_at_ms)}")
         print(f"action_digest={request.action_digest}")
+        print(f"quorum={quorum_label(request.quorum)}")
+        print(f"tally={tally_line(request)}")
         print(f"deduplicated={str(proposal.deduplicated).lower()}")
+        print(f"auto_approved={str(proposal.auto_approved).lower()}")
+        if proposal.policy_rule_id is not None:
+            print(f"policy_rule_id={one_line(proposal.policy_rule_id)}")
+            print(f"policy_reason={one_line(proposal.policy_reason or '')}")
     return _EXIT_OK
 
 
@@ -267,6 +302,10 @@ def _print_pending(request: Request, *, as_json: bool) -> int:
                 "summary": request.summary,
                 "action_digest": request.action_digest,
                 "expires_at_ms": request.expires_at_ms,
+                "quorum": request.quorum.required,
+                "approvers": list(request.quorum.approvers),
+                "approvals_count": request.approvals_count,
+                "rejections_count": request.rejections_count,
                 "verified": False,
                 "action": None,
                 "canonical_json": None,
@@ -276,6 +315,8 @@ def _print_pending(request: Request, *, as_json: bool) -> int:
         print(f"{status} {request.id}")
         print(f"summary={one_line(request.summary)}")
         print(f"expires={format_utc(request.expires_at_ms)}")
+        print(f"quorum={quorum_label(request.quorum)}")
+        print(f"tally={tally_line(request)}")
         print(f"payload_fingerprint={digest_fingerprint(request.action_digest)}")
     return _EXIT_PENDING
 

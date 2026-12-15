@@ -12,6 +12,7 @@ from examples.fastapi_app import create_app
 AGENT = {"Authorization": "Bearer agent-token"}
 ALICE = {"Authorization": "Bearer alice-token"}
 BOB = {"Authorization": "Bearer bob-token"}
+CAROL = {"Authorization": "Bearer carol-token"}
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def http_env(tmp_path):
             "agent-token": "agent:planner",
             "alice-token": "alice@corp",
             "bob-token": "bob@corp",
+            "carol-token": "carol@corp",
         },
         clock=clock,
     )
@@ -37,13 +39,22 @@ def create_request(
     summary: str = "Send the email",
     ttl_seconds: float = 60,
     dedupe_key: str | None = None,
+    quorum: int = 1,
+    approvers: list[str] | None = None,
+    action: dict | None = None,
 ) -> dict:
     body = {
         "workflow_id": "wf_http",
-        "action": {"to": "customer@example.com", "tool": "send_email"},
+        "action": (
+            {"to": "customer@example.com", "tool": "send_email"}
+            if action is None
+            else action
+        ),
         "summary": summary,
         "ttl_seconds": ttl_seconds,
         "requested_by": "mallory@corp",
+        "quorum": quorum,
+        "approvers": [] if approvers is None else approvers,
     }
     if dedupe_key is not None:
         body["dedupe_key"] = dedupe_key
@@ -358,3 +369,170 @@ def test_decisions_require_the_idempotency_header_for_all_endpoints(
         )
         assert response.status_code == 400, action
         assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_two_of_three_approval_returns_202_then_200(http_env) -> None:
+    client, _clock, _app = http_env
+    request = create_request(
+        client,
+        quorum=2,
+        approvers=["alice@corp", "bob@corp", "carol@corp"],
+    )
+    assert request["quorum"] == 2
+    assert request["approvers"] == [
+        "alice@corp",
+        "bob@corp",
+        "carol@corp",
+    ]
+    assert request["approvals_count"] == 0
+
+    first = client.post(
+        f"/approvals/{request['id']}/approve",
+        headers={**ALICE, "Idempotency-Key": "alice-1"},
+        json={"expected_digest": request["action_digest"]},
+    )
+    assert first.status_code == 202, first.text
+    body = first.json()
+    assert body["status"] == "pending"
+    assert body["approvals"] == 1
+    assert body["required"] == 2
+    assert body["vote"]["actor"] == "alice@corp"
+    assert body["vote"]["vote"] == "approve"
+
+    shown = client.get(f"/approvals/{request['id']}", headers=ALICE)
+    assert shown.json()["request"]["status"] == "pending"
+    assert shown.json()["request"]["approvals_count"] == 1
+    assert len(shown.json()["votes"]) == 1
+
+    second = client.post(
+        f"/approvals/{request['id']}/approve",
+        headers={**BOB, "Idempotency-Key": "bob-1"},
+        json={"expected_digest": request["action_digest"]},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["outcome"]["status"] == "approved"
+    assert second.json()["outcome"]["actor"] == "bob@corp"
+
+    shown = client.get(f"/approvals/{request['id']}", headers=ALICE)
+    assert shown.json()["request"]["status"] == "approved"
+    assert len(shown.json()["votes"]) == 2
+    assert shown.json()["outcome"]["status"] == "approved"
+
+
+def test_undesignated_http_responder_gets_403(http_env) -> None:
+    client, _clock, _app = http_env
+    request = create_request(
+        client,
+        quorum=2,
+        approvers=["alice@corp", "bob@corp"],
+    )
+
+    response = client.post(
+        f"/approvals/{request['id']}/approve",
+        headers={**CAROL, "Idempotency-Key": "carol-1"},
+        json={"expected_digest": request["action_digest"]},
+    )
+
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "not_an_approver"
+    assert error["current"]["actor"] == "carol@corp"
+
+
+def test_duplicate_http_ballot_gets_409(http_env) -> None:
+    client, _clock, _app = http_env
+    request = create_request(
+        client,
+        quorum=2,
+        approvers=["alice@corp", "bob@corp"],
+    )
+    first = client.post(
+        f"/approvals/{request['id']}/approve",
+        headers={**ALICE, "Idempotency-Key": "alice-1"},
+        json={"expected_digest": request["action_digest"]},
+    )
+    assert first.status_code == 202
+
+    second = client.post(
+        f"/approvals/{request['id']}/approve",
+        headers={**ALICE, "Idempotency-Key": "alice-2"},
+        json={"expected_digest": request["action_digest"]},
+    )
+
+    assert second.status_code == 409
+    error = second.json()["error"]
+    assert error["code"] == "already_voted"
+    assert error["current"] == {
+        "request_id": request["id"],
+        "actor": "alice@corp",
+        "approvals": 1,
+        "required": 2,
+        "status": "pending",
+    }
+
+
+def test_invalid_http_quorum_gets_400(http_env) -> None:
+    client, _clock, _app = http_env
+    response = client.post(
+        "/approvals",
+        headers=AGENT,
+        json={
+            "workflow_id": "wf",
+            "action": {},
+            "summary": "bad quorum",
+            "ttl_seconds": 60,
+            "quorum": 2,
+            "approvers": ["alice@corp"],
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+def test_http_policy_auto_approval_reports_and_verifies(tmp_path) -> None:
+    from approval_gate.clock import ManualClock as HttpClock
+    from approval_gate.policy import AutoApproveRule, PolicyEngine
+
+    clock = HttpClock(1_000_000)
+    app = create_app(
+        db_path=tmp_path / "policy.sqlite3",
+        tokens={
+            "agent-token": "agent:planner",
+            "alice-token": "alice@corp",
+        },
+        clock=clock,
+        policy_engine=PolicyEngine(
+            (
+                AutoApproveRule(
+                    rule_id="read-only",
+                    reason="safe tool",
+                    field_equals={"tool": "read_file"},
+                ),
+            ),
+        ),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/approvals",
+            headers=AGENT,
+            json={
+                "workflow_id": "wf",
+                "action": {"tool": "read_file"},
+                "summary": "read a file",
+                "ttl_seconds": 60,
+            },
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["auto_approved"] is True
+        assert body["policy_rule_id"] == "read-only"
+        assert body["request"]["status"] == "approved"
+
+        shown = client.get(
+            f"/approvals/{body['request']['id']}",
+            headers=ALICE,
+        )
+        assert shown.status_code == 200
+        assert shown.json()["outcome"]["actor"] == "system:policy"
+        assert shown.json()["votes"] == []

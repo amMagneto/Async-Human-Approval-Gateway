@@ -19,10 +19,12 @@ from .clock import (
 )
 from .errors import (
     AlreadyDecided,
+    AlreadyVoted,
     DigestMismatch,
     IdempotencyConflict,
     IntegrityError,
     InvalidRequest,
+    NotAnApprover,
     RequestCancelled,
     RequestExpired,
     RequestNotFound,
@@ -34,23 +36,29 @@ from .models import (
     Outcome,
     PendingPage,
     Proposal,
+    Quorum,
     Request,
     Status,
     Transition,
     VerifiedAction,
+    Vote,
+    VoteReceipt,
 )
 from .payload import (
     canonicalize_action,
     freeze_canonical_action,
     sha256_hex,
 )
+from .policy import PolicyContext, PolicyEngine
 from .state import Event
 from .stores.base import (
+    AutoApproval,
     NewRequest,
     ResponseCommand,
     ResponseKind,
     ResponseResult,
     Store,
+    validate_quorum,
 )
 
 __all__ = ["ApprovalGate"]
@@ -85,6 +93,7 @@ class ApprovalGate:
         async_sleeper: AsyncSleeper,
         poll_interval: float = 1.0,
         on_transition: TransitionCallback | None = None,
+        policy_engine: PolicyEngine | None = None,
     ) -> None:
         self._store = store
         self._clock = clock
@@ -96,6 +105,7 @@ class ApprovalGate:
             "poll_interval",
         )
         self._on_transition = on_transition
+        self._policy_engine = _optional_policy_engine(policy_engine)
 
     def propose(
         self,
@@ -106,6 +116,8 @@ class ApprovalGate:
         requested_by: str,
         ttl: timedelta,
         dedupe_key: str | None = None,
+        quorum: Quorum | None = None,
+        policy_engine: PolicyEngine | None = None,
     ) -> Proposal:
         _require_text(workflow_id, "workflow_id")
         _require_text(summary, "summary", max_length=_MAX_SUMMARY)
@@ -114,6 +126,28 @@ class ApprovalGate:
             _require_text(dedupe_key, "dedupe_key")
         ttl_ms = _ttl_milliseconds(ttl)
         canonical = canonicalize_action(action)
+
+        effective_quorum = Quorum() if quorum is None else quorum
+        try:
+            validate_quorum(effective_quorum)
+        except IntegrityError as exc:
+            raise InvalidRequest(str(exc)) from exc
+
+        engine = self._resolve_policy_engine(policy_engine)
+        auto: AutoApproval | None = None
+        if engine is not None:
+            match = engine.evaluate(
+                PolicyContext(
+                    workflow_id=workflow_id,
+                    action=freeze_canonical_action(canonical),
+                    requested_by=requested_by,
+                ),
+            )
+            if match is not None:
+                auto = AutoApproval(
+                    rule_id=match.rule_id,
+                    reason=match.reason,
+                )
 
         result = self._store.propose(
             NewRequest(
@@ -125,12 +159,18 @@ class ApprovalGate:
                 summary=summary,
                 requested_by=requested_by,
                 ttl_ms=ttl_ms,
+                quorum=effective_quorum,
+                auto_approval=auto,
             ),
         )
         self._notify(result.transitions)
+        applied = result.auto_approval
         return Proposal(
             request=result.request,
             deduplicated=result.deduplicated,
+            auto_approved=applied is not None,
+            policy_rule_id=None if applied is None else applied.rule_id,
+            policy_reason=None if applied is None else applied.reason,
         )
 
     def get(self, request_id: str) -> Request | None:
@@ -170,6 +210,14 @@ class ApprovalGate:
         """
 
         return self._store.outcome(request_id)
+
+    def votes(self, request_id: str) -> tuple[Vote, ...]:
+        """Return the recorded ballots in the order they were cast."""
+
+        _require_text(request_id, "request_id")
+        if self._store.get(request_id) is None:
+            raise RequestNotFound(f"request {request_id!r} does not exist")
+        return self._store.list_votes(request_id)
 
     def pending(
         self,
@@ -212,7 +260,7 @@ class ApprovalGate:
         expected_digest: str,
         idempotency_key: str,
         reason: str | None = None,
-    ) -> Outcome:
+    ) -> Outcome | VoteReceipt:
         _require_text(request_id, "request_id")
         _require_text(responder, "responder")
         _require_text(
@@ -249,7 +297,7 @@ class ApprovalGate:
         )
         _validate_digest(expected_digest)
         _validate_reason(reason)
-        return self._respond(
+        result = self._respond(
             request_id=request_id,
             operation=Event.REJECT,
             actor=responder,
@@ -257,6 +305,9 @@ class ApprovalGate:
             expected_digest=expected_digest,
             idempotency_key=idempotency_key,
         )
+        if isinstance(result, VoteReceipt):
+            raise IntegrityError("a rejection did not terminate the request")
+        return result
 
     def cancel(
         self,
@@ -274,7 +325,7 @@ class ApprovalGate:
             max_length=_MAX_IDEMPOTENCY_KEY,
         )
         _validate_reason(reason)
-        return self._respond(
+        result = self._respond(
             request_id=request_id,
             operation=Event.CANCEL,
             actor=actor,
@@ -282,6 +333,9 @@ class ApprovalGate:
             expected_digest=None,
             idempotency_key=idempotency_key,
         )
+        if isinstance(result, VoteReceipt):
+            raise IntegrityError("a cancellation did not terminate the request")
+        return result
 
     def wait(
         self,
@@ -404,7 +458,7 @@ class ApprovalGate:
         reason: str | None,
         expected_digest: str | None,
         idempotency_key: str,
-    ) -> Outcome:
+    ) -> Outcome | VoteReceipt:
         fingerprint = operation_fingerprint(
             request_id=request_id,
             operation=operation,
@@ -425,13 +479,39 @@ class ApprovalGate:
         )
         if result.transition is not None:
             self._notify((result.transition,))
-        return self._translate(result)
+        return self._translate(
+            result,
+            request_id=request_id,
+            actor=actor,
+        )
 
-    def _translate(self, result: ResponseResult) -> Outcome:
+    def _translate(
+        self,
+        result: ResponseResult,
+        *,
+        request_id: str,
+        actor: str,
+    ) -> Outcome | VoteReceipt:
         if result.kind in (ResponseKind.APPLIED, ResponseKind.REPLAYED):
             if result.outcome is None:
                 raise IntegrityError("store returned no outcome")
             return result.outcome
+        if result.kind in (
+            ResponseKind.VOTE_RECORDED,
+            ResponseKind.VOTE_REPLAYED,
+        ):
+            if result.vote is None:
+                raise IntegrityError("store returned no vote")
+            return VoteReceipt(
+                request_id=result.vote.request_id,
+                actor=result.vote.actor,
+                vote=result.vote.vote,
+                at_ms=result.vote.at_ms,
+                approvals=result.approvals,
+                rejections=result.rejections,
+                required=result.required,
+                replayed=result.kind is ResponseKind.VOTE_REPLAYED,
+            )
         if result.kind is ResponseKind.NOT_FOUND:
             raise RequestNotFound("request does not exist")
         if result.kind is ResponseKind.IDEMPOTENCY_CONFLICT:
@@ -441,6 +521,15 @@ class ApprovalGate:
         if result.kind is ResponseKind.DIGEST_MISMATCH:
             raise DigestMismatch(
                 "expected_digest does not match the stored action digest",
+            )
+        if result.kind is ResponseKind.NOT_AN_APPROVER:
+            raise NotAnApprover(request_id=request_id, actor=actor)
+        if result.kind is ResponseKind.ALREADY_VOTED:
+            raise AlreadyVoted(
+                request_id=request_id,
+                actor=actor,
+                approvals=result.approvals,
+                required=result.required,
             )
         if result.outcome is None:
             raise IntegrityError("terminal store result returned no outcome")
@@ -490,6 +579,24 @@ class ApprovalGate:
                 "timeout must be a finite, non-negative number",
             )
         return self._clock.now_ms() + round(timeout * 1_000)
+
+    def _resolve_policy_engine(
+        self,
+        override: PolicyEngine | None,
+    ) -> PolicyEngine | None:
+        if override is not None:
+            return _optional_policy_engine(override)
+        return self._policy_engine
+
+
+def _optional_policy_engine(
+    engine: PolicyEngine | None,
+) -> PolicyEngine | None:
+    if engine is None:
+        return None
+    if not isinstance(engine, PolicyEngine):
+        raise InvalidRequest("policy_engine must be a PolicyEngine or None")
+    return engine
 
 
 def _require_text(

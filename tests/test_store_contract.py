@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from approval_gate.models import Status
+from approval_gate.models import Quorum, Status
 from approval_gate.payload import canonicalize_action, sha256_hex, thaw_json
 from approval_gate.state import Event
-from approval_gate.stores import ResponseCommand, ResponseKind
+from approval_gate.stores import AutoApproval, ResponseCommand, ResponseKind
 
 from support import StoreHarness
 
@@ -653,3 +653,278 @@ def test_approval_at_one_millisecond_before_deadline_succeeds(
     assert result.kind is ResponseKind.APPLIED
     assert result.outcome is not None
     assert result.outcome.at_ms == request.expires_at_ms - 1
+
+
+def test_two_of_three_quorum_records_ballots_until_m_is_reached(
+    harness: StoreHarness,
+) -> None:
+    quorum = Quorum(
+        required=2,
+        approvers=("alice@corp", "bob@corp", "carol@corp"),
+    )
+    request = harness.propose(quorum=quorum).request
+    assert request.quorum == quorum
+    assert request.approvals_count == 0
+    assert request.required_approvals == 2
+
+    first = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        reason="reviewed",
+        idempotency_key="alice-1",
+    )
+
+    assert first.kind is ResponseKind.VOTE_RECORDED
+    assert first.vote is not None
+    assert first.vote.actor == "alice@corp"
+    assert first.outcome is None
+    assert first.transition is None
+    assert first.approvals == 1
+    assert first.required == 2
+    assert harness.store.get(request.id).status is Status.PENDING
+    assert harness.store.get(request.id).version == 0
+    assert harness.store.outcome(request.id) is None
+    assert (harness.store.get_transition(request.id)) is None
+
+    second = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="bob@corp",
+        reason="also reviewed",
+        idempotency_key="bob-1",
+    )
+
+    assert second.kind is ResponseKind.APPLIED
+    assert second.outcome is not None
+    assert second.outcome.status is Status.APPROVED
+    assert second.outcome.actor == "bob@corp"
+    assert second.transition is not None
+    assert second.transition.to_status is Status.APPROVED
+    assert harness.store.get(request.id).status is Status.APPROVED
+    assert harness.store.get(request.id).approvals_count == 2
+    assert harness.store.get(request.id).version == 1
+
+    votes = harness.store.list_votes(request.id)
+    assert [vote.actor for vote in votes] == ["alice@corp", "bob@corp"]
+    assert [vote.vote.value for vote in votes] == ["approve", "approve"]
+    assert [vote.reason for vote in votes] == ["reviewed", "also reviewed"]
+
+
+def test_duplicate_actor_ballot_replays_or_conflicts(
+    harness: StoreHarness,
+) -> None:
+    quorum = Quorum(required=2, approvers=("alice@corp", "bob@corp"))
+    request = harness.propose(quorum=quorum).request
+    first = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        idempotency_key="alice-1",
+    )
+    assert first.kind is ResponseKind.VOTE_RECORDED
+
+    replay = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        idempotency_key="alice-1",
+    )
+    assert replay.kind is ResponseKind.VOTE_REPLAYED
+    assert replay.vote == first.vote
+    assert replay.approvals == 1
+    assert replay.required == 2
+
+    conflict = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        reason="a different operation",
+        idempotency_key="alice-1",
+    )
+    assert conflict.kind is ResponseKind.IDEMPOTENCY_CONFLICT
+
+    already = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        idempotency_key="alice-2",
+    )
+    assert already.kind is ResponseKind.ALREADY_VOTED
+    assert already.approvals == 1
+    assert already.required == 2
+    assert len(harness.store.list_votes(request.id)) == 1
+
+
+def test_undesignated_actor_cannot_vote(
+    harness: StoreHarness,
+) -> None:
+    quorum = Quorum(required=2, approvers=("alice@corp", "bob@corp"))
+    request = harness.propose(quorum=quorum).request
+
+    result = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="mallory@evil",
+        idempotency_key="mallory-1",
+    )
+
+    assert result.kind is ResponseKind.NOT_AN_APPROVER
+    assert result.vote is None
+    assert harness.store.list_votes(request.id) == ()
+    assert harness.store.get(request.id).status is Status.PENDING
+    assert harness.store.outcome(request.id) is None
+
+
+def test_any_designated_rejection_terminates_immediately(
+    harness: StoreHarness,
+) -> None:
+    quorum = Quorum(
+        required=2,
+        approvers=("alice@corp", "bob@corp", "carol@corp"),
+    )
+    request = harness.propose(quorum=quorum).request
+    harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        idempotency_key="alice-1",
+    )
+
+    result = harness.respond(
+        request.id,
+        Event.REJECT,
+        actor="bob@corp",
+        reason="unsafe change",
+        idempotency_key="bob-1",
+    )
+
+    assert result.kind is ResponseKind.APPLIED
+    assert result.outcome is not None
+    assert result.outcome.status is Status.REJECTED
+    assert result.outcome.actor == "bob@corp"
+    assert result.outcome.reason == "unsafe change"
+    assert harness.store.get(request.id).status is Status.REJECTED
+    assert harness.store.get(request.id).approvals_count == 1
+    assert harness.store.get(request.id).rejections_count == 1
+
+
+def test_expired_request_keeps_its_recorded_ballots(
+    harness: StoreHarness,
+) -> None:
+    quorum = Quorum(required=2, approvers=("alice@corp", "bob@corp"))
+    request = harness.propose(quorum=quorum, ttl_ms=1_000).request
+    harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="alice@corp",
+        idempotency_key="alice-1",
+    )
+    harness.clock.advance_ms(1_000)
+
+    result = harness.respond(
+        request.id,
+        Event.APPROVE,
+        actor="bob@corp",
+        idempotency_key="bob-1",
+    )
+
+    assert result.kind is ResponseKind.EXPIRED
+    assert result.outcome is not None
+    assert result.outcome.status is Status.EXPIRED
+    votes = harness.store.list_votes(request.id)
+    assert [vote.actor for vote in votes] == ["alice@corp"]
+
+
+def test_policy_auto_approval_records_a_system_transition(
+    harness: StoreHarness,
+) -> None:
+    auto = AutoApproval(rule_id="read-only", reason="known safe tool")
+
+    result = harness.propose(auto_approval=auto)
+
+    assert result.deduplicated is False
+    assert result.auto_approval == auto
+    assert result.request.status is Status.APPROVED
+    assert result.request.version == 1
+    assert result.request.approvals_count == 0
+    assert result.request.rejections_count == 0
+    assert harness.store.list_votes(result.request.id) == ()
+    assert len(result.transitions) == 1
+    transition = result.transitions[0]
+    assert transition.actor == "system:policy"
+    assert transition.to_status is Status.APPROVED
+    assert transition.reason == "auto_approved: read-only: known safe tool"
+    assert transition.idempotency_key is not None
+    assert transition.idempotency_key.startswith("policy:")
+    assert len(transition.idempotency_key) == len("policy:") + 32
+    assert transition.request_fingerprint is not None
+    assert len(transition.request_fingerprint) == 64
+    outcome = harness.store.outcome(result.request.id)
+    assert outcome is not None
+    assert outcome.status is Status.APPROVED
+    assert outcome.actor == "system:policy"
+
+
+def test_policy_auto_approval_is_ignored_on_a_pending_dedupe_hit(
+    harness: StoreHarness,
+) -> None:
+    first = harness.propose(dedupe_key="release-42").request
+    auto = AutoApproval(rule_id="read-only", reason="known safe tool")
+
+    second = harness.propose(
+        dedupe_key="release-42",
+        auto_approval=auto,
+    )
+
+    assert second.deduplicated is True
+    assert second.request.id == first.id
+    assert second.request.status is Status.PENDING
+    assert second.auto_approval is None
+    assert second.transitions == ()
+
+
+def test_policy_auto_approval_applies_after_dedupe_becomes_terminal(
+    harness: StoreHarness,
+) -> None:
+    first = harness.propose(dedupe_key="release-42").request
+    harness.respond(
+        first.id,
+        Event.CANCEL,
+        actor="agent:planner",
+        idempotency_key="cancel-1",
+    )
+    auto = AutoApproval(rule_id="read-only", reason="known safe tool")
+
+    second = harness.propose(
+        dedupe_key="release-42",
+        auto_approval=auto,
+    )
+
+    assert second.deduplicated is False
+    assert second.request.id != first.id
+    assert second.request.status is Status.APPROVED
+    assert second.auto_approval == auto
+
+
+@pytest.mark.parametrize(
+    "quorum",
+    [
+        Quorum(required=0),
+        Quorum(required=2),
+        Quorum(required=3, approvers=("a", "b")),
+        Quorum(required=1, approvers=("a", "a")),
+        Quorum(required=1, approvers=("system:policy",)),
+    ],
+)
+def test_invalid_quorum_is_rejected_before_storage(
+    harness: StoreHarness,
+    quorum: Quorum,
+) -> None:
+    from approval_gate.errors import IntegrityError
+
+    with pytest.raises(IntegrityError):
+        harness.propose(quorum=quorum)
+
+    assert harness.store.list() == []
+

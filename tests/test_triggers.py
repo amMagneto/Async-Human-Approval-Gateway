@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from approval_gate.clock import ManualClock
+from approval_gate.models import Quorum, Status
 from approval_gate.stores import SqliteStore
 from approval_gate.state import Event
 
@@ -477,6 +478,16 @@ def test_only_one_terminal_transition_per_request(
     with raw_connection(path) as connection:
         connection.execute(
             """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'alice@corp', 'approve', ?, 'reviewed',
+                      'vote-1', ?)
+            """,
+            (request.id, harness.clock.now_ms(), "c" * 64),
+        )
+        connection.execute(
+            """
             UPDATE requests SET status = 'approved', version = version + 1
             WHERE id = ?
             """,
@@ -586,3 +597,326 @@ def test_request_checks_reject_invalid_rows(
             """,
             (digest, summary, created, expires),
         )
+
+
+def _insert_vote(
+    connection: sqlite3.Connection,
+    *,
+    request_id: str,
+    actor: str,
+    key: str,
+    at_ms: int,
+    vote: str = "approve",
+    fingerprint: str = "c" * 64,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO votes (
+            request_id, actor, vote, at_ms, reason,
+            idempotency_key, request_fingerprint
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?)
+        """,
+        (request_id, actor, vote, at_ms, key, fingerprint),
+    )
+
+
+def _mark_approved(
+    connection: sqlite3.Connection,
+    request_id: str,
+) -> None:
+    connection.execute(
+        """
+        UPDATE requests SET status = 'approved', version = version + 1
+        WHERE id = ?
+        """,
+        (request_id,),
+    )
+
+
+@pytest.mark.parametrize("votes", [0, 1])
+def test_human_approval_transition_requires_enough_votes(
+    trigger_db: tuple[StoreHarness, Path],
+    votes: int,
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+    ).request
+    now_ms = harness.clock.now_ms()
+
+    with raw_connection(path) as connection:
+        for index in range(votes):
+            _insert_vote(
+                connection,
+                request_id=request.id,
+                actor=("alice@corp", "bob@corp")[index],
+                key=f"vote-{index}",
+                at_ms=now_ms,
+            )
+        _mark_approved(connection, request.id)
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO transitions (
+                request_id, from_status, to_status, actor, reason, at_ms,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'pending', 'approved', 'alice@corp', NULL, ?,
+                      'key-1', ?)
+            """,
+            (request.id, now_ms, "a" * 64),
+            "approval requires quorum",
+        )
+
+
+def test_human_approval_transition_is_allowed_at_exact_quorum(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp", "carol@corp"),
+        ),
+    ).request
+    now_ms = harness.clock.now_ms()
+
+    with raw_connection(path) as connection:
+        for index, actor in enumerate(("alice@corp", "bob@corp")):
+            _insert_vote(
+                connection,
+                request_id=request.id,
+                actor=actor,
+                key=f"vote-{index}",
+                at_ms=now_ms,
+            )
+        _mark_approved(connection, request.id)
+        connection.execute(
+            """
+            INSERT INTO transitions (
+                request_id, from_status, to_status, actor, reason, at_ms,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'pending', 'approved', 'bob@corp', NULL, ?,
+                      'key-1', ?)
+            """,
+            (request.id, now_ms, "a" * 64),
+        )
+        count = connection.execute(
+            "SELECT COUNT(*) FROM transitions WHERE request_id = ?",
+            (request.id,),
+        ).fetchone()[0]
+    assert count == 1
+
+
+def test_policy_actor_is_exempt_from_the_human_quorum(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(
+            required=2,
+            approvers=("alice@corp", "bob@corp"),
+        ),
+    ).request
+    now_ms = harness.clock.now_ms()
+
+    with raw_connection(path) as connection:
+        _mark_approved(connection, request.id)
+        connection.execute(
+            """
+            INSERT INTO transitions (
+                request_id, from_status, to_status, actor, reason, at_ms,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'pending', 'approved', 'system:policy',
+                      'auto_approved: demo: demo', ?, 'policy:key', ?)
+            """,
+            (request.id, now_ms, "a" * 64),
+        )
+        count = connection.execute(
+            "SELECT COUNT(*) FROM transitions WHERE request_id = ?",
+            (request.id,),
+        ).fetchone()[0]
+    assert count == 1
+
+
+def test_vote_on_a_non_pending_request_aborts(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose().request
+    harness.respond(request.id, Event.REJECT, reason="no")
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'alice@corp', 'approve', ?, NULL, 'late', ?)
+            """,
+            (request.id, harness.clock.now_ms(), "c" * 64),
+            "vote on a non-pending request",
+        )
+
+
+def test_vote_at_or_after_deadline_aborts(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(ttl_ms=1_000).request
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'alice@corp', 'approve', ?, NULL, 'late', ?)
+            """,
+            (request.id, request.expires_at_ms, "c" * 64),
+            "at or after deadline",
+        )
+
+
+def test_vote_by_an_undesignated_actor_aborts(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(required=2, approvers=("alice@corp", "bob@corp")),
+    ).request
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'mallory@evil', 'approve', ?, NULL, 'bad', ?)
+            """,
+            (request.id, harness.clock.now_ms(), "c" * 64),
+            "designated approver",
+        )
+
+
+def test_system_actor_cannot_cast_a_vote(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose().request
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO votes (
+                request_id, actor, vote, at_ms, reason,
+                idempotency_key, request_fingerprint
+            ) VALUES (?, 'system:policy', 'approve', ?, NULL, 'bad', ?)
+            """,
+            (request.id, harness.clock.now_ms(), "c" * 64),
+        )
+
+
+def test_votes_are_append_only(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose().request
+    with raw_connection(path) as connection:
+        _insert_vote(
+            connection,
+            request_id=request.id,
+            actor="alice@corp",
+            key="vote-1",
+            at_ms=harness.clock.now_ms(),
+        )
+        assert_aborts(
+            connection,
+            "UPDATE votes SET reason = 'changed' WHERE request_id = ?",
+            (request.id,),
+            "votes are append-only",
+        )
+        assert_aborts(
+            connection,
+            "DELETE FROM votes WHERE request_id = ?",
+            (request.id,),
+            "votes are append-only",
+        )
+
+
+def test_designated_approvers_are_immutable(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(required=1, approvers=("alice@corp", "bob@corp")),
+    ).request
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            "UPDATE request_approvers SET actor = 'mallory' WHERE request_id = ?",
+            (request.id,),
+            "approvers are immutable",
+        )
+        assert_aborts(
+            connection,
+            "DELETE FROM request_approvers WHERE request_id = ?",
+            (request.id,),
+            "approvers are immutable",
+        )
+
+
+def test_approvers_cannot_be_added_to_a_terminal_request(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose(
+        quorum=Quorum(required=1, approvers=("alice@corp",)),
+    ).request
+    harness.respond(request.id, Event.APPROVE)
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO request_approvers (request_id, actor, ordinal)
+            VALUES (?, 'bob@corp', 1)
+            """,
+            (request.id,),
+            "pending requests",
+        )
+
+
+def test_request_quorum_is_immutable_and_positive(
+    trigger_db: tuple[StoreHarness, Path],
+) -> None:
+    harness, path = trigger_db
+    request = harness.propose().request
+
+    with raw_connection(path) as connection:
+        assert_aborts(
+            connection,
+            "UPDATE requests SET quorum_m = 2 WHERE id = ?",
+            (request.id,),
+            "immutable request field",
+        )
+        assert_aborts(
+            connection,
+            """
+            INSERT INTO requests (
+                id, workflow_id, dedupe_key, status, action_json,
+                action_digest, summary, requested_by, created_at_ms,
+                expires_at_ms, version, quorum_m
+            ) VALUES ('req_zero', 'wf', NULL, 'pending', '{}', ?,
+                      'summary', 'agent', 1000, 2000, 0, 0)
+            """,
+            ("a" * 64,),
+        )
+

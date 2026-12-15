@@ -13,10 +13,10 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request as HttpRequest
+from fastapi import Depends, FastAPI, Header, HTTPException, Request as HttpRequest, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from approval_gate.clock import (
     Clock,
@@ -27,11 +27,13 @@ from approval_gate.clock import (
 )
 from approval_gate.errors import (
     AlreadyDecided,
+    AlreadyVoted,
     ApprovalError,
     DigestMismatch,
     IdempotencyConflict,
     IntegrityError,
     InvalidRequest,
+    NotAnApprover,
     RequestCancelled,
     RequestExpired,
     RequestNotFound,
@@ -39,7 +41,8 @@ from approval_gate.errors import (
     StoreBusy,
 )
 from approval_gate.gate import ApprovalGate
-from approval_gate.models import Status
+from approval_gate.models import Outcome, Quorum, Status, VoteReceipt
+from approval_gate.policy import PolicyEngine
 from approval_gate.serialization import outcome_to_dict, request_to_dict
 from approval_gate.stores.sqlite import SqliteStore
 
@@ -55,9 +58,11 @@ DEFAULT_TOKENS: dict[str, str] = {
 
 _ERROR_STATUS: dict[type[ApprovalError], int] = {
     InvalidRequest: 400,
+    NotAnApprover: 403,
     RequestNotFound: 404,
     IdempotencyConflict: 409,
     AlreadyDecided: 409,
+    AlreadyVoted: 409,
     RequestExpired: 410,
     RequestCancelled: 410,
     DigestMismatch: 412,
@@ -73,6 +78,8 @@ class CreateApprovalBody(BaseModel):
     summary: str
     ttl_seconds: float = 3_600.0
     dedupe_key: str | None = None
+    quorum: int = 1
+    approvers: list[str] = Field(default_factory=list)
 
 
 class ApproveBody(BaseModel):
@@ -94,6 +101,7 @@ def create_app(
     db_path: str | Path | None = None,
     tokens: Mapping[str, str] | None = None,
     clock: Clock | None = None,
+    policy_engine: PolicyEngine | None = None,
 ) -> FastAPI:
     resolved_path = db_path or os.environ.get(
         "APPROVAL_GATE_DB",
@@ -109,6 +117,7 @@ def create_app(
         ids=UuidIds(),
         sync_sleeper=RealSyncSleeper(),
         async_sleeper=RealAsyncSleeper(),
+        policy_engine=policy_engine,
     )
 
     @asynccontextmanager
@@ -186,6 +195,19 @@ def create_app(
                 "reason": outcome.reason,
                 "at_ms": outcome.at_ms,
             }
+        elif isinstance(exc, AlreadyVoted):
+            payload["error"]["current"] = {
+                "request_id": exc.request_id,
+                "actor": exc.actor,
+                "approvals": exc.approvals,
+                "required": exc.required,
+                "status": "pending",
+            }
+        elif isinstance(exc, NotAnApprover):
+            payload["error"]["current"] = {
+                "request_id": exc.request_id,
+                "actor": exc.actor,
+            }
         return JSONResponse(status_code=status_code, content=payload)
 
     @app.get("/approvals")
@@ -217,6 +239,16 @@ def create_app(
         )
         return {
             "request": request_to_dict(request),
+            "votes": [
+                {
+                    "seq": vote.seq,
+                    "actor": vote.actor,
+                    "vote": vote.vote.value,
+                    "at_ms": vote.at_ms,
+                    "reason": vote.reason,
+                }
+                for vote in gate.votes(request_id)
+            ],
             "outcome": None if outcome is None else outcome_to_dict(outcome),
         }
 
@@ -233,10 +265,17 @@ def create_app(
             requested_by=principal,
             ttl=ttl,
             dedupe_key=body.dedupe_key,
+            quorum=Quorum(
+                required=body.quorum,
+                approvers=tuple(body.approvers),
+            ),
         )
         return {
             "request": request_to_dict(proposal.request),
             "deduplicated": proposal.deduplicated,
+            "auto_approved": proposal.auto_approved,
+            "policy_rule_id": proposal.policy_rule_id,
+            "policy_reason": proposal.policy_reason,
         }
 
     @app.post("/approvals/{request_id}/approve")
@@ -244,6 +283,7 @@ def create_app(
         request_id: str,
         body: ApproveBody,
         principal: Principal,
+        response: Response,
         idempotency_key: IdempotencyKey = None,
     ) -> dict[str, Any]:
         _require_idempotency_key(idempotency_key)
@@ -255,16 +295,31 @@ def create_app(
                 status_code=403,
                 detail="the demo denies self-approval",
             )
-        outcome = gate.approve(
+        result: Outcome | VoteReceipt = gate.approve(
             request_id,
             responder=principal,
             expected_digest=body.expected_digest,
             idempotency_key=idempotency_key,
             reason=body.reason,
         )
+        if isinstance(result, VoteReceipt):
+            response.status_code = 202
+            return {
+                "vote": {
+                    "request_id": result.request_id,
+                    "actor": result.actor,
+                    "vote": result.vote.value,
+                    "at_ms": result.at_ms,
+                },
+                "approvals": result.approvals,
+                "rejections": result.rejections,
+                "required": result.required,
+                "status": "pending",
+                "replayed": result.replayed,
+            }
         return {
-            "outcome": outcome_to_dict(outcome),
-            "replayed": outcome.replayed,
+            "outcome": outcome_to_dict(result),
+            "replayed": result.replayed,
         }
 
     @app.post("/approvals/{request_id}/reject")
